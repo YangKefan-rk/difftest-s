@@ -220,7 +220,7 @@ class DPIC[T <: DifftestBundle](gen: T, config: GatewayConfig) extends DPICBase(
         "difftest_rvwmo_source_prefix(io_coreid, io_index, io_producerKind, io_producerLane, " +
           "io_contract, io_delayEdges, io_sourceCycle, io_closedThrough, io_producedCount, io_sequence);"
       )
-    case observed: DifftestSourceEvent =>
+    case observed: DifftestSourceEvent if observed.sourceId.isDefined =>
       val timestamp = if (gen.elements.contains("timestamp")) "io_timestamp" else "UINT64_MAX"
       Seq(
         s"difftest_rvwmo_source_event(io_coreid, io_sourceId, ${observed.producerKind}, " +
@@ -409,7 +409,9 @@ object DPIC {
     interfaceCpp += ""
     interfaceCpp += "#include <cstdint>"
     interfaceCpp += "#include \"diffstate.h\""
+    interfaceCpp += "#if defined(CONFIG_DIFFTEST_SOURCEPREFIXEVENT) || defined(CONFIG_DIFFTEST_SOURCERESETEVENT)"
     interfaceCpp += "#include \"rvwmo/source_boundary.h\""
+    interfaceCpp += "#endif"
     interfaceCpp += "#if defined(CONFIG_DIFFTEST_BATCH) && !defined(CONFIG_PLATFORM_FPGA)"
     interfaceCpp += "#include \"svdpi.h\""
     interfaceCpp += "#endif // CONFIG_DIFFTEST_BATCH && !CONFIG_PLATFORM_FPGA"

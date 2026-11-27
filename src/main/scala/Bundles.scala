@@ -271,6 +271,10 @@ class MemoryTimeEvent extends DifftestBaseBundle {
   val timestamp = UInt(64.W)
 }
 
+class MemoryFrameEvent extends DifftestBaseBundle with HasValid {
+  val timestamp = UInt(64.W)
+}
+
 // Sampled in an always-on integration domain, including inactive harts.
 class SourceResetEvent extends DifftestBaseBundle {
   val asserted = Bool()

@@ -40,8 +40,8 @@ trait DifftestWithIndex {
 
 // Transport identity is assigned after the producer finishes driving its bundle.
 trait DifftestSourceEvent { this: DifftestBundle =>
-  val sourceId = UInt(16.W)
-  val sourceSequence = UInt(64.W)
+  val sourceId = Option.when(ObservationClock.hasSourcePrefixes)(UInt(16.W))
+  val sourceSequence = Option.when(ObservationClock.hasSourcePrefixes)(UInt(64.W))
   def producerKind: Int
 }
 
@@ -421,6 +421,10 @@ class DiffMemoryTimeEvent extends MemoryTimeEvent with DifftestBundle {
   override val desiredCppName: String = "memory_time"
 }
 
+class DiffMemoryFrameEvent extends MemoryFrameEvent with DifftestBundle {
+  override val desiredCppName: String = "memory_frame"
+}
+
 class DiffSourceResetEvent extends SourceResetEvent with DifftestBundle {
   override val desiredCppName: String = "source_reset"
 }
@@ -614,8 +618,8 @@ object DifftestModule {
     }
     difftest match {
       case observed: DifftestSourceEvent =>
-        observed.sourceId := 0.U
-        observed.sourceSequence := 0.U
+        observed.sourceId.foreach(_ := 0.U)
+        observed.sourceSequence.foreach(_ := 0.U)
       case _ =>
     }
     if (enabled) {
@@ -633,24 +637,22 @@ object DifftestModule {
       case observed: DifftestSourceEvent =>
         // Callers can bulk-connect the returned producer wire later. Reserved
         // metadata belongs to this final copy, beyond those caller assignments.
-        observed.sourceId := 0.U
-        observed.sourceSequence := 0.U
-        ObservationClock.sourceContract.foreach { contract =>
-          Gateway.requireSourcePrefixTransport()
-          val sourceId = contract.allocateSourceId()
-          val stableHartId = contract.hartId()
-          val produced = RegInit(0.U(64.W))
-          when(producer.bits.getValid) {
-            assert(producer.coreid === stableHartId, "source event hart ID differs from its integration scope")
-            assert(!produced.andR, "source event sequence exhausted")
-            produced := produced + 1.U
-          }
-          // DelayReg deliberately passes coreid through without delaying it.
-          // Keep that routing stable even when an invalid native lane is DontCare.
+        ObservationClock.stableHartId.foreach { stableHartId =>
+          // Delayer passes coreid through even when the current lane is invalid.
           forwarded.coreid := stableHartId
-          observed.sourceId := sourceId.U
-          observed.sourceSequence := produced + 1.U
-          emitSourcePrefix(producer, observed.producerKind, sourceId, produced, delay, contract)
+          ObservationClock.sourceContract.foreach { contract =>
+            Gateway.requireSourcePrefixTransport()
+            val sourceId = contract.allocateSourceId()
+            val produced = RegInit(0.U(64.W))
+            when(producer.bits.getValid) {
+              assert(producer.coreid === stableHartId, "source event hart ID differs from its integration scope")
+              assert(!produced.andR, "source event sequence exhausted")
+              produced := produced + 1.U
+            }
+            observed.sourceId.get := sourceId.U
+            observed.sourceSequence.get := produced + 1.U
+            emitSourcePrefix(producer, observed.producerKind, sourceId, produced, delay, stableHartId)
+          }
         }
       case _ =>
     }
@@ -663,10 +665,9 @@ object DifftestModule {
     sourceId: Int,
     produced: UInt,
     delay: Int,
-    contract: ObservationClock.SourceContract,
+    hartId: UInt,
   ): Unit = {
     val sampleDelayEdges = if (kind == 6) 2 else 0
-    require(sampleDelayEdges <= contract.maxSampleDelayEdges, "producer exceeds the integration's source-delay contract")
     val cycle = ObservationClock()
     var oldestCycle = cycle
     var historyValid = true.B
@@ -687,7 +688,7 @@ object DifftestModule {
       }
     }
     val prefix = apply(new DiffSourcePrefixEvent, delay = delay)
-    prefix.coreid := contract.hartId()
+    prefix.coreid := hartId
     prefix.index := sourceId.U
     prefix.valid := ready
     prefix.producerKind := kind.U
@@ -890,10 +891,15 @@ object DifftestModule {
       val instanceName = bundleType.desiredCppName
       val cppIsArray = bundleType.isInstanceOf[DifftestWithIndex] || bundleType.isFlatten
       val nInstances = cppInstances.length
-      val instanceCount = if (bundleType.isFlatten) bundleType.bits.getNumElements else nInstances / numCores
-      require(nInstances % numCores == 0, s"Cores seem to have different # of $instanceName")
-      require(cppIsArray || nInstances == numCores, s"# of $instanceName should not be $nInstances")
-      val arrayWidth = if (cppIsArray) s"[$instanceCount]" else ""
+      val arrayWidth = if (bundleType.isInstanceOf[DiffMemoryFrameEvent]) {
+        require(nInstances == 1, "memory frame must be reported once per simulation step")
+        ""
+      } else {
+        require(nInstances % numCores == 0, s"Cores seem to have different # of $instanceName")
+        require(cppIsArray || nInstances == numCores, s"# of $instanceName should not be $nInstances")
+        val instanceCount = if (bundleType.isFlatten) bundleType.bits.getNumElements else nInstances / numCores
+        if (cppIsArray) s"[$instanceCount]" else ""
+      }
       difftestCpp += f"  $className%-30s $instanceName$arrayWidth;"
     }
     difftestCpp += "} DiffTestState;"

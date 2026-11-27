@@ -137,6 +137,7 @@ object Gateway {
   private var config = GatewayConfig()
   
   def needEndpoint = config.needEndpoint
+  def supportsSynchronousDpi: Boolean = !config.needEndpoint && !config.isNonBlock && config.useDPICtype
 
   def setConfig(cfg: String): Unit = {
     cfg.foreach {
@@ -162,7 +163,7 @@ object Gateway {
 
   def requireSourcePrefixTransport(): Unit = {
     require(
-      !config.needEndpoint && !config.isNonBlock && !config.isFPGA && !config.isGSIM,
+      supportsSynchronousDpi,
       "source-prefix certification requires direct synchronous DPI transport",
     )
   }
