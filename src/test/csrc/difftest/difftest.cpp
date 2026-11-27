@@ -28,7 +28,9 @@
 #include <vector>
 #if NUM_CORES > 1
 #include "rvwmo/runtime.h"
+#ifdef CONFIG_DIFFTEST_SOURCEPREFIXEVENT
 #include "rvwmo/source_boundary.h"
+#endif
 #endif
 #if defined(CONFIG_DIFFTEST_SQUASH) && !defined(CONFIG_PLATFORM_FPGA)
 #include "svdpi.h"
@@ -193,8 +195,6 @@ int difftest_init() {
   native_exit_codes.assign(NUM_CORES, STATE_RUNNING);
 #ifdef CONFIG_DIFFTEST_SOURCEPREFIXEVENT
   rvwmo::source_boundary().reset(NUM_CORES, CONFIG_DIFF_SOURCE_PREFIX_WIDTH);
-#else
-  rvwmo::source_boundary().reset(NUM_CORES, 0);
 #endif
 #endif
 #ifdef CONFIG_DIFFTEST_PERFCNT
@@ -1407,11 +1407,7 @@ bool Difftest::check_translation(uint64_t vaddr, bool is_fetch) {
     return proxy->read_pte(address, &value);
   };
   auto read_global = [](uint64_t address, uint64_t &value) {
-    if (!in_pmem(address) || !in_pmem(address + 7)) {
-      return false;
-    }
-    read_globalmem(address, &value, 8);
-    return true;
+    return multicore_runtime().read_reference_global(address, sizeof(value), reinterpret_cast<uint8_t *>(&value));
   };
   for (const auto &event : active_translations) {
     const bool stage2 = event.s2xlate == onlyStage2;

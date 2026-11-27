@@ -46,4 +46,53 @@ CheckResult ReferenceRead::finish() {
   active_ = false;
   return result;
 }
+
+void ReferenceMemoryView::begin_frame(uint64_t cycle) {
+  current_cycle_ = cycle;
+  if (cycle >= delay_cycles)
+    frames_.erase(frames_.begin(), frames_.upper_bound(cycle - delay_cycles));
+}
+
+ReferenceMemoryView::Frame *ReferenceMemoryView::frame_for(uint64_t cycle) {
+  if (cycle > current_cycle_ || current_cycle_ - cycle >= delay_cycles)
+    return nullptr;
+  return &frames_[cycle];
+}
+
+void ReferenceMemoryView::remember_write(uint64_t cycle, uint64_t address, uint8_t previous) {
+  if (auto *frame = frame_for(cycle))
+    frame->previous_bytes.try_emplace(address, previous);
+}
+
+void ReferenceMemoryView::remember_store(uint64_t cycle, uint64_t store_uid, const MemoryStore &store) {
+  if (auto *frame = frame_for(cycle))
+    frame->published_stores.push_back({store_uid, store});
+}
+
+std::optional<uint8_t> ReferenceMemoryView::previous_byte(uint64_t address) const {
+  for (const auto &entry : frames_) {
+    const auto &bytes = entry.second.previous_bytes;
+    auto previous = bytes.find(address);
+    if (previous != bytes.end())
+      return previous->second;
+  }
+  return std::nullopt;
+}
+
+const ReferenceMemoryView::PublishedStore *ReferenceMemoryView::preceding_store(
+    unsigned hart, uint64_t before_po, uint64_t address) const {
+  const PublishedStore *latest = nullptr;
+  for (const auto &entry : frames_) {
+    for (const auto &published : entry.second.published_stores) {
+      const auto &store = published.store;
+      if (store.writer.hart != hart || store.po >= before_po || address < store.address ||
+          (latest && store.po <= latest->store.po))
+        continue;
+      const auto offset = address - store.address;
+      if (offset < store.mask.size() && store.mask[offset])
+        latest = &published;
+    }
+  }
+  return latest;
+}
 } // namespace rvwmo

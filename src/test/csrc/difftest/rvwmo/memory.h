@@ -61,8 +61,10 @@ public:
   std::string stage_local(const MemoryStore &store);
   std::string confirm_local(const MemoryStore &reference);
   // Translation/fetch view only; architectural data loads use timed snapshots.
-  bool read_local(uint32_t hart, uint64_t before_po, uint64_t address, uint8_t &byte) const;
-  bool has_pending_local(uint32_t hart, uint64_t before_po, uint64_t address) const;
+  bool read_local(uint32_t hart, uint64_t before_po, uint64_t address, uint8_t &byte,
+                  std::optional<uint64_t> after_po = std::nullopt) const;
+  bool has_pending_local(uint32_t hart, uint64_t before_po, uint64_t address,
+                         std::optional<uint64_t> after_po = std::nullopt) const;
   // writers[i] names the logical store responsible for transaction byte i.
   // completed contains all merged logical stores, including overwritten stores.
   std::string commit_global(uint64_t address, const std::vector<uint8_t> &bytes, const std::vector<uint8_t> &mask,

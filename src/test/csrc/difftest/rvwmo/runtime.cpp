@@ -2,7 +2,9 @@
 #include "dependency.h"
 #include "globalmem.h"
 #include "logical_store_mask.h"
+#ifdef CONFIG_DIFFTEST_SOURCEPREFIXEVENT
 #include "source_boundary.h"
+#endif
 #include "sha256.h"
 #ifdef DIFFTEST_S_UC_NATIVE_V1
 #include "uc_bridge.h"
@@ -20,6 +22,10 @@
 #include <type_traits>
 #include <unistd.h>
 #include <utility>
+
+#if defined(CONFIG_DIFFTEST_MEMORYFRAMEEVENT) && defined(CONFIG_DIFFTEST_SOURCEPREFIXEVENT)
+#error "Memory frame and source-prefix transport cannot be used together"
+#endif
 
 namespace rvwmo {
 namespace {
@@ -261,11 +267,20 @@ Runtime::Runtime(unsigned harts, UcRamProfile uc_profile)
             read_globalmem(address, &byte, 1);
             return byte;
           },
-          [](uint64_t address, uint8_t byte) { update_globalmem(address, &byte, 1, 1); }),
+          [this](uint64_t address, uint8_t byte) {
+#ifdef CONFIG_DIFFTEST_MEMORYFRAMEEVENT
+            uint8_t previous = 0;
+            read_globalmem(address, &previous, 1);
+            reference_memory_.remember_write(reference_write_cycle_, address, previous);
+#endif
+            update_globalmem(address, &byte, 1, 1);
+          }),
       checker_(memory_), uc_profile_(std::move(uc_profile)) {
+#ifdef CONFIG_DIFFTEST_SOURCEPREFIXEVENT
   const char *output = std::getenv("DIFFTEST_S_SEMANTIC_OUTPUT");
   const char *observed_prefix = std::getenv("DIFFTEST_S_OBSERVED_PREFIX");
   semantic_export_enabled_ = output && *output && observed_prefix && std::strcmp(observed_prefix, "1") == 0;
+#endif
   coverage_ = initialize_uc_profile();
 }
 
@@ -366,6 +381,7 @@ CheckResult Runtime::submit_uc_completion(const UcCompletion &completion) {
 
 CheckResult Runtime::validate_uc_source(unsigned hart, const UcSourcePosition &position,
                                        const std::set<unsigned> &allowed) {
+#ifdef CONFIG_DIFFTEST_SOURCEPREFIXEVENT
   if (!allowed.count(position.source_id))
     return {CheckStatus::Unsupported, 0, "UC observation has no qualified profile producer"};
   if (!position.sequence || !position.cycle || position.cycle == UINT64_MAX || position.cycle > latest_cycle_)
@@ -386,6 +402,12 @@ CheckResult Runtime::validate_uc_source(unsigned hart, const UcSourcePosition &p
     return invalid("UC source sequence is reused or arrived behind the completed watermark");
   last = position.sequence; // Raw diagnostic phases can leave valid sequence gaps.
   return {};
+#else
+  (void)hart;
+  (void)position;
+  (void)allowed;
+  return {CheckStatus::Unsupported, 0, "typed UC source requires source-prefix transport"};
+#endif
 }
 
 CheckResult Runtime::bind_uc_request(const UcRequest &request) {
@@ -648,7 +670,7 @@ CheckResult Runtime::consume_native_uc_effect(const UcJoinedEffect &effect) {
 CheckResult Runtime::capture_native_uc(const std::vector<DiffTestState *> &states) {
   if (uc_profile_.kind != UcRamProfileKind::LinkNanExtraMemNative)
     return {};
-#ifdef DIFFTEST_S_UC_NATIVE_V1
+#if defined(DIFFTEST_S_UC_NATIVE_V1) && defined(CONFIG_DIFFTEST_MEMORYTIMEEVENT)
   auto &bridge = *uc_profile_.native_bridge;
   if (sfuzz_uc_raw_poisoned_v1() || !sfuzz_uc_raw_drain_v1()) {
     const auto state = bridge.snapshot();
@@ -699,7 +721,7 @@ std::optional<uint64_t> Runtime::uc_effective_watermark(std::optional<uint64_t> 
 }
 
 void Runtime::print_native_uc_diagnostics(const char *phase) const {
-#ifdef DIFFTEST_S_UC_NATIVE_V1
+#if defined(DIFFTEST_S_UC_NATIVE_V1) && defined(CONFIG_DIFFTEST_SOURCEPREFIXEVENT)
   if (uc_profile_.kind != UcRamProfileKind::LinkNanExtraMemNative || !uc_profile_.native_bridge)
     return;
   const auto state = uc_profile_.native_bridge->snapshot();
@@ -760,11 +782,39 @@ bool Runtime::read_reference_memory(unsigned hart, uint64_t address, size_t size
                                      : h.last_retired_uid + (h.last_retired_uid != UINT64_MAX);
   for (size_t byte = 0; byte < size; ++byte) {
     const uint64_t at = address + byte;
-    if (memory_.read_local(hart, before_po, at, bytes[byte]))
+    std::optional<uint64_t> after_po;
+#ifdef CONFIG_DIFFTEST_MEMORYFRAMEEVENT
+    const auto *published = reference_memory_.preceding_store(hart, before_po, at);
+    if (published)
+      after_po = published->store.po;
+#endif
+    if (memory_.read_local(hart, before_po, at, bytes[byte], after_po))
       continue;
-    if (memory_.has_pending_local(hart, before_po, at) || !global_memory().read(at, bytes + byte, 1))
+    if (memory_.has_pending_local(hart, before_po, at, after_po))
+      return false;
+#ifdef CONFIG_DIFFTEST_MEMORYFRAMEEVENT
+    if (published) {
+      const auto store = h.stores.find(published->store_uid);
+      if (store != h.stores.end() && !store->second.ref_verified)
+        return false;
+      bytes[byte] = published->store.bytes[at - published->store.address];
+      continue;
+    }
+#endif
+    if (!read_reference_global(at, 1, bytes + byte))
       return false;
   }
+  return true;
+}
+
+bool Runtime::read_reference_global(uint64_t address, size_t size, uint8_t *bytes) const {
+  if (!global_memory().read(address, bytes, size))
+    return false;
+#ifdef CONFIG_DIFFTEST_MEMORYFRAMEEVENT
+  for (size_t byte = 0; byte < size; ++byte)
+    if (const auto previous = reference_memory_.previous_byte(address + byte))
+      bytes[byte] = *previous;
+#endif
   return true;
 }
 
@@ -791,11 +841,20 @@ CheckResult Runtime::bind_store(Hart &hart, const OperationId &id, uint64_t uid)
   store_uids_.emplace(id, uid);
   return {};
 }
+CheckResult Runtime::timestamp_memory_event(uint64_t cycle) {
+#ifdef CONFIG_DIFFTEST_MEMORYFRAMEEVENT
+  if (!frame_cycle_ || cycle != *frame_cycle_)
+    return invalid("memory event timestamp " + std::to_string(cycle) + " does not match simulation frame " +
+                   (frame_cycle_ ? std::to_string(*frame_cycle_) : "missing"));
+#endif
+  timestamp(cycle);
+  return {};
+}
+
 void Runtime::timestamp(uint64_t cycle) {
   latest_cycle_ = std::max(latest_cycle_, cycle);
   last_effect_cycle_ = std::max(last_effect_cycle_, cycle);
   touched_cycles_.insert(cycle);
-  last_event_tick_ = capture_tick_;
 }
 CheckResult Runtime::allocate(unsigned hart, uint16_t rob) {
   auto &h = harts_.at(hart);
@@ -902,6 +961,12 @@ CheckResult Runtime::complete_group(const Group &group, ObservationTime time) {
       checker_.observe_global(group.address, group.bytes, architectural_mask, writers, completed, completion_times);
   if (!accepted(result))
     return result;
+#ifdef CONFIG_DIFFTEST_MEMORYFRAMEEVENT
+  for (size_t index = 0; index < group.member_count; ++index) {
+    const auto uid = pending_stores[index];
+    reference_memory_.remember_store(group.cycle, uid, h.stores.at(uid).memory);
+  }
+#endif
   if (semantic_export_enabled_) {
     if (semantic_loads_.size() + semantic_groups_.size() == max_semantic_events) {
       semantic_export_overflow_ = true;
@@ -1031,7 +1096,9 @@ CheckResult Runtime::capture_atomics(unsigned hart, DiffTestState &state) {
            std::make_pair(right.timestamp, priority(right.phase));
   });
   for (const auto &event : events) {
-    timestamp(event.timestamp);
+    auto stamped = timestamp_memory_event(event.timestamp);
+    if (!stamped)
+      return stamped;
     if (event.phase == 3) {
       if (h.atomic_inflight)
         return invalid("overlapping atomic lifecycles on one hart");
@@ -1177,6 +1244,9 @@ CheckResult Runtime::advance(uint64_t watermark) {
   ordering_pending_.clear();
   while (!events_.empty() && std::get<0>(events_.begin()->first) <= watermark) {
     auto &event = *events_.begin();
+#ifdef CONFIG_DIFFTEST_MEMORYFRAMEEVENT
+    reference_write_cycle_ = std::get<0>(event.first);
+#endif
     ranks_consumed_ = 1;
     auto result = event.second({next_rank_, true});
     if (!result) {
@@ -1202,7 +1272,6 @@ CheckResult Runtime::advance(uint64_t watermark) {
 }
 
 CheckResult Runtime::capture(const std::vector<DiffTestState *> &states) {
-  ++capture_tick_;
   finalized_ = false;
   touched_cycles_.clear();
   for (auto &hart : harts_)
@@ -1222,12 +1291,28 @@ CheckResult Runtime::capture(const std::vector<DiffTestState *> &states) {
 #endif
 #if NUM_CORES > 1 && defined(CONFIG_DIFFTEST_STORELOCALEVENT) && defined(CONFIG_DIFFTEST_LOADSNAPSHOTEVENT) && \
     defined(CONFIG_DIFFTEST_SBUFFEREVENT) && defined(CONFIG_DIFFTEST_TLBEVENT) &&                               \
-    defined(CONFIG_DIFFTEST_MEMORYTIMEEVENT) && defined(CONFIG_DIFFTEST_SOURCEPREFIXEVENT) &&                 \
+    (defined(CONFIG_DIFFTEST_MEMORYFRAMEEVENT) ||                                                             \
+     (defined(CONFIG_DIFFTEST_MEMORYTIMEEVENT) && defined(CONFIG_DIFFTEST_SOURCEPREFIXEVENT))) &&             \
     !defined(CONFIG_DIFFTEST_STOREEVENT) && !defined(CONFIG_DIFFTEST_BATCH) && !defined(CONFIG_DIFFTEST_REPLAY)
-  if (states.size() != harts_.size())
+  if (states.empty() || states.size() != harts_.size())
     return invalid("runtime hart count differs from event producer");
+#ifdef CONFIG_DIFFTEST_MEMORYFRAMEEVENT
+  auto &frame = states.front()->memory_frame;
+  if (frame.valid) {
+    if (frame_cycle_ && (frame.timestamp <= *frame_cycle_ || frame.timestamp - *frame_cycle_ != 1))
+      return invalid("nonconsecutive simulation memory frame: previous=" + std::to_string(*frame_cycle_) +
+                     " received=" + std::to_string(frame.timestamp));
+    frame_cycle_ = frame.timestamp;
+    frame.valid = 0;
+    latest_cycle_ = *frame_cycle_;
+    reference_memory_.begin_frame(*frame_cycle_);
+  } else if (frame_cycle_) {
+    return invalid("missing simulation memory frame");
+  }
+#else
   for (const auto *state: states)
     latest_cycle_ = std::max(latest_cycle_, state->memory_time.timestamp);
+#endif
   // Existing ROB-allocation TLB clears cover every instruction, in rename-port
   // order. Preserve them for the independent translation checker.
   for (unsigned hart = 0; hart < states.size(); ++hart) {
@@ -1235,6 +1320,10 @@ CheckResult Runtime::capture(const std::vector<DiffTestState *> &states) {
       continue;
     for (unsigned port = 0; port < CONFIG_DIFF_TLB_WIDTH; ++port) {
       auto &event = states[hart]->tlb[port];
+#ifdef CONFIG_DIFFTEST_MEMORYFRAMEEVENT
+      if (event.valid && !frame_cycle_)
+        return invalid("TLB event arrived before the first simulation memory frame");
+#endif
       if (event.valid && event.clear && !event.isFetch) {
         auto result = allocate(hart, event.id);
         if (!result)
@@ -1245,9 +1334,16 @@ CheckResult Runtime::capture(const std::vector<DiffTestState *> &states) {
   for (unsigned hart = 0; hart < states.size(); ++hart) {
     auto &h = harts_[hart];
     auto &state = *states[hart];
-    for (unsigned port = 0; port < CONFIG_DIFF_COMMIT_WIDTH; ++port)
-      if (!h.done && state.commit[port].valid)
-        timestamp(state.commit[port].timestamp);
+    for (const auto &commit : state.commit) {
+      if (h.done || !commit.valid)
+        continue;
+#ifdef CONFIG_DIFFTEST_MEMORYFRAMEEVENT
+      if (!frame_cycle_ || commit.timestamp > *frame_cycle_)
+        return invalid("ROB retirement is outside the simulation memory frame");
+#else
+      timestamp(commit.timestamp);
+#endif
+    }
     for (unsigned port = 0; port < CONFIG_DIFF_STORE_LOCAL_WIDTH; ++port) {
       auto &event = state.store_local[port];
       if (!event.valid)
@@ -1255,7 +1351,9 @@ CheckResult Runtime::capture(const std::vector<DiffTestState *> &states) {
       event.valid = 0;
       if (h.done)
         continue;
-      timestamp(event.timestamp);
+      auto stamped = timestamp_memory_event(event.timestamp);
+      if (!stamped)
+        return stamped;
       auto allocation = h.allocations.find(event.robidx);
       if (allocation == h.allocations.end())
         return invalid("StoreLocal lacks its ROB allocation");
@@ -1336,7 +1434,9 @@ CheckResult Runtime::capture(const std::vector<DiffTestState *> &states) {
       event.valid = 0;
       if (h.done)
         continue;
-      timestamp(event.timestamp);
+      auto stamped = timestamp_memory_event(event.timestamp);
+      if (!stamped)
+        return stamped;
       if (event.clear)
         continue; // Allocation identity is supplied for every instruction above.
       auto allocation = h.allocations.find(event.robidx);
@@ -1370,10 +1470,10 @@ CheckResult Runtime::capture(const std::vector<DiffTestState *> &states) {
       load->operation.load = true;
       load->operation.source_kind = ReadSourceKind::ModeledWitness;
       load->actual.assign(event.data, event.data + 16);
+      load->source_cycle = event.timestamp;
 #ifdef CONFIG_DIFFTEST_SOURCEPREFIXEVENT
       load->source_id = event.sourceId;
       load->source_sequence = event.sourceSequence;
-      load->source_cycle = event.timestamp;
 #endif
       h.loads[allocation->second] = load;
       loads_by_cycle_[event.timestamp].push_back(load);
@@ -1396,7 +1496,9 @@ CheckResult Runtime::capture(const std::vector<DiffTestState *> &states) {
       auto &group = member.first->second;
       if (transport_watermark_ && event.timestamp <= *transport_watermark_)
         return invalid("global completion arrived behind completed transport watermark");
-      timestamp(event.timestamp);
+      auto stamped = timestamp_memory_event(event.timestamp);
+      if (!stamped)
+        return stamped;
       group.hart = hart;
       group.id = event.groupId;
       group.cycle = event.timestamp;
@@ -1459,11 +1561,14 @@ CheckResult Runtime::capture(const std::vector<DiffTestState *> &states) {
   }
   if (!covered())
     return coverage_;
+#ifdef CONFIG_DIFFTEST_MEMORYFRAMEEVENT
+  const auto memory_closed = frame_cycle_;
+#else
+  // Native UC and pre-frame builds attest every required producer separately.
   if (latest_cycle_ == 0)
     return {};
-  // The slowest actual producer prefix determines closure, including gated
-  // clocks and delivery counts. No host callback order supplies a memory rank.
   const auto memory_closed = uc_effective_watermark(source.closed_through);
+#endif
   if (!memory_closed)
     return {};
   auto result = advance(*memory_closed);
@@ -1471,7 +1576,7 @@ CheckResult Runtime::capture(const std::vector<DiffTestState *> &states) {
 #else
   (void)states;
   return unsupported(
-      "multicore RVWMO requires qualified StoreLocal/Sbuffer producers and source-prefix transport");
+      "multicore RVWMO requires qualified StoreLocal/Sbuffer producers and a memory frame or source prefixes");
 #endif
 }
 
@@ -1482,7 +1587,8 @@ CheckResult Runtime::before_commit(unsigned hart, unsigned port, DiffTestState &
     return coverage_;
   if (harts_.at(hart).done)
     return {};
-#if NUM_CORES > 1 && defined(CONFIG_DIFFTEST_LOADEVENT) && defined(CONFIG_DIFFTEST_SOURCEPREFIXEVENT)
+#if NUM_CORES > 1 && defined(CONFIG_DIFFTEST_LOADEVENT) && \
+    (defined(CONFIG_DIFFTEST_MEMORYFRAMEEVENT) || defined(CONFIG_DIFFTEST_SOURCEPREFIXEVENT))
   auto &h = harts_.at(hart);
   const auto &commit = state.commit[port];
   if (h.active)
@@ -2034,8 +2140,6 @@ CheckResult Runtime::note_done(unsigned hart, int code) {
   h.done = true;
   h.exit_code = code;
   h.end_uid = h.last_retired_uid;
-  if (all_done())
-    all_done_tick_ = capture_tick_;
   return {};
 }
 bool Runtime::all_done() const {
@@ -2058,15 +2162,15 @@ CheckResult Runtime::finish() {
     if (!complete) return complete;
   }
 #endif
-#ifdef CONFIG_DIFFTEST_SOURCEPREFIXEVENT
+#ifdef CONFIG_DIFFTEST_MEMORYFRAMEEVENT
+  if (!transport_watermark_ || *transport_watermark_ < last_effect_cycle_)
+    return pending("INCOMPLETE_RUN: final simulation memory frame has not been captured");
+#elif defined(CONFIG_DIFFTEST_SOURCEPREFIXEVENT)
   const auto source = source_boundary().snapshot();
   if (!source.status)
     return failure_ = source.status;
   if (!source.catalog_complete || !source.closed_through || *source.closed_through < last_effect_cycle_ || source.pending_prefixes)
     return pending("INCOMPLETE_RUN: required source prefixes or event deliveries have not closed");
-#else
-  if (capture_tick_ <= std::max(all_done_tick_, last_event_tick_) + 4)
-    return pending("INCOMPLETE_RUN: observation transport has not drained");
 #endif
   for (const auto &h : harts_) {
     if (h.atomic_inflight)
@@ -2100,11 +2204,9 @@ CheckResult Runtime::finish() {
   if (!memory_closed || *memory_closed < last_effect_cycle_)
     return pending("INCOMPLETE_RUN: native/legacy source or joined effect prefixes remain open");
   auto result = advance(*memory_closed);
-#else
-  auto result = advance(latest_cycle_ > 3 ? latest_cycle_ - 3 : 0);
-#endif
   if (!result)
     return result;
+#endif
   if (!events_.empty())
     return pending("INCOMPLETE_RUN: captured memory events await source-cycle closure");
   for (const auto &hart : harts_)
@@ -2151,15 +2253,26 @@ bool Runtime::print_final_statistics() {
                 static_cast<unsigned long long>(memory_stats.store_audits),
                 static_cast<unsigned long long>(memory_stats.cross_hart_reads));
   }
+#ifdef CONFIG_DIFFTEST_MEMORYFRAMEEVENT
+  const auto closed_through = transport_watermark_;
+  const size_t pending_prefixes = 0;
+#elif defined(CONFIG_DIFFTEST_SOURCEPREFIXEVENT)
   const auto source = source_boundary().snapshot();
   const bool closed = source.status && source.catalog_complete && source.closed_through && !source.pending_prefixes &&
                       *source.closed_through >= last_effect_cycle_;
+  const auto closed_through = closed ? source.closed_through : std::nullopt;
+  const auto pending_prefixes = source.pending_prefixes;
+#else
+  const std::optional<uint64_t> closed_through;
+  const size_t pending_prefixes = 0;
+#endif
   std::printf("RVWMO_SESSION_STATS_V1 watermarked=%u closed_through=%llu last_effect_cycle=%llu "
               "pending_events=%llu pending_retirements=%llu pending_loads=%llu "
               "pending_stores=%llu pending_atomics=%llu all_harts_done=%u\n",
-              static_cast<unsigned>(closed), static_cast<unsigned long long>(source.closed_through.value_or(0)),
+              static_cast<unsigned>(closed_through && *closed_through >= last_effect_cycle_),
+              static_cast<unsigned long long>(closed_through.value_or(0)),
               static_cast<unsigned long long>(last_effect_cycle_),
-              static_cast<unsigned long long>(events_.size() + source.pending_prefixes),
+              static_cast<unsigned long long>(events_.size() + pending_prefixes),
               static_cast<unsigned long long>(checker_.pending_retirements()),
               static_cast<unsigned long long>(checker_.pending_loads()),
               static_cast<unsigned long long>(memory_.pending_stores()),

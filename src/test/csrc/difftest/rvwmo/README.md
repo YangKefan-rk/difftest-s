@@ -43,11 +43,19 @@ checks. DUT load results never initialize expected reference bytes.
 On the direct Nanhu Runtime path, `DiffStoreLocalEvent` stages a scalar RAM
 store's identity and DUT bytes for comparison only. At retirement the matching
 Spike `difftest_exec_store_v1` single step returns its own physical address,
-data, and byte mask. Only a matching trace supplies LocalMem bytes. A later
-StoreEvent is checked against the saved trace without consuming Spike's FIFO
-again. Global publication still follows the ordered DUT effect, including when
+data, and byte mask. Only a matching trace supplies LocalMem bytes. The
+Sbuffer completion publishes the matching store group without consuming
+another Spike trace. Global publication follows the ordered DUT effect, including when
 it precedes the REF audit; such a store cannot certify a load until audited.
 The existing per-frame architectural state comparison is unchanged.
+
+The synchronous Nanhu simulation advances cached memory effects after all of
+the frame's DPI callbacks. The NoC observation clock labels the frame and its
+memory events. Runtime rejects missing frames and misaligned timestamps and
+still requires arbitration evidence for overlapping cross-hart effects in one
+cycle. The retiring instruction uses its saved data-load snapshot. Fetch and
+page-table reads use a four-cycle byte history and the hart's audited local
+stores to preserve the earlier reference view while GlobalMem advances.
 
 ## Coalesced publication
 

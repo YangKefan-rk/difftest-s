@@ -100,6 +100,7 @@ public:
   CheckResult note_done(unsigned hart, int code);
   CheckResult finish();
   bool read_reference_memory(unsigned hart, uint64_t address, size_t size, uint8_t *bytes) const;
+  bool read_reference_global(uint64_t address, size_t size, uint8_t *bytes) const;
   bool covered() const {
     return bool(coverage_);
   }
@@ -330,9 +331,11 @@ private:
   uint64_t ranks_consumed_ = 1;
   uint64_t latest_cycle_ = 0;
   uint64_t last_effect_cycle_ = 0;
-  uint64_t capture_tick_ = 0;
-  uint64_t last_event_tick_ = 0;
-  uint64_t all_done_tick_ = 0;
+#ifdef CONFIG_DIFFTEST_MEMORYFRAMEEVENT
+  std::optional<uint64_t> frame_cycle_;
+  ReferenceMemoryView reference_memory_;
+  uint64_t reference_write_cycle_ = 0;
+#endif
   CheckResult coverage_;
   CheckResult failure_;
   bool finalized_ = false;
@@ -397,6 +400,7 @@ private:
   void collect_released_stores();
   void record_checked_fused_retirement(Active &active);
   size_t pending_atomics() const;
+  CheckResult timestamp_memory_event(uint64_t cycle);
   void timestamp(uint64_t cycle);
   static void observe_reference_instruction(void *context, uint64_t pc, uint32_t instruction);
 };

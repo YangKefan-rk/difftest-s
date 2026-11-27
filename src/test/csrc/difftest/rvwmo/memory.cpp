@@ -46,16 +46,19 @@ const Memory::StoreRecord *Memory::preceding_local(uint32_t hart, uint64_t befor
   return selected;
 }
 
-bool Memory::read_local(uint32_t hart, uint64_t before_po, uint64_t address, uint8_t &byte) const {
+bool Memory::read_local(uint32_t hart, uint64_t before_po, uint64_t address, uint8_t &byte,
+                        std::optional<uint64_t> after_po) const {
   const auto *selected = preceding_local(hart, before_po, address);
-  if (!selected || selected->awaits_reference)
+  if (!selected || (after_po && selected->store.po <= *after_po) || selected->awaits_reference)
     return false;
   byte = selected->store.bytes.at(address - selected->store.address);
   return true;
 }
 
-bool Memory::has_pending_local(uint32_t hart, uint64_t before_po, uint64_t address) const {
-  return preceding_local(hart, before_po, address) != nullptr;
+bool Memory::has_pending_local(uint32_t hart, uint64_t before_po, uint64_t address,
+                               std::optional<uint64_t> after_po) const {
+  const auto *selected = preceding_local(hart, before_po, address);
+  return selected && (!after_po || selected->store.po > *after_po);
 }
 
 void Memory::StoreRecord::read_byte(uint64_t address, MemoryByte &byte) const {
