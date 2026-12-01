@@ -46,20 +46,12 @@ void PpoChecker::OrderSummary::include(OrderSummary other) {
 }
 
 PpoChecker::OrderPoint PpoChecker::point(const MemoryOperation &operation) {
-  const bool ordinary = !operation.atomic && !operation.lr && !operation.sc && !operation.acquire &&
-                        !operation.release && !operation.rcsc && !operation.has_paired_lr;
   const auto first = stamp(operation, false);
   ObservationTime time;
   if (first.valid)
     time = operation.load && operation.read_time.valid && operation.read_time.rank == first.rank
              ? operation.read_time : operation.write_time;
-  return {operation.id, time, ordinary && operation.load && !operation.store,
-          ordinary && operation.store && !operation.load};
-}
-
-bool PpoChecker::unordered(const OrderPoint &point) {
-  return (point.ordinary_load && (point.time.unordered_read_group || point.time.unordered_effect_group)) ||
-         (point.ordinary_store && point.time.unordered_effect_group);
+  return {operation.id, time};
 }
 
 CheckResult PpoChecker::compare(const DependencySummary &before, const OrderPoint &after, unsigned rule) {
@@ -68,8 +60,6 @@ CheckResult PpoChecker::compare(const DependencySummary &before, const OrderPoin
   std::ostringstream text;
   text << "PPO rule " << rule << ": hart " << after.id.hart << " uid " << before.source.uid << " rank " << before.rank
        << " must precede uid " << after.id.uid << " rank " << after.time.rank;
-  if (before.rank == after.time.rank && unordered(after))
-    return {CheckStatus::Incomplete, rule, text.str() + "; the certified group lacks intra-group order evidence"};
   return {CheckStatus::Violation, rule, text.str()};
 }
 
@@ -85,8 +75,7 @@ CheckResult PpoChecker::check_certified_after(const StoreTime &store, const Orde
 
 void PpoChecker::tighten_upper(PendingStore &store, const OrderPoint &after, unsigned rule) {
   auto &bound = store.upper[rule];
-  if (!bound || after.time.rank < bound->after.time.rank ||
-      (after.time.rank == bound->after.time.rank && !unordered(after)))
+  if (!bound || after.time.rank <= bound->after.time.rank)
     bound = UpperBound{after};
 }
 
@@ -402,7 +391,7 @@ CheckResult PpoChecker::observe_store(const OperationId &store, ObservationTime 
     return {CheckStatus::Invalid, 0, "deferred PPO store publication lacks a timestamp"};
   if (found->second.clock->after && time.rank <= found->second.clock->after->rank)
     return {CheckStatus::Invalid, 0, "store publication contradicts its certified closed-prefix lower bound"};
-  const OrderPoint published{store, time, false, true};
+  const OrderPoint published{store, time};
   const DependencySummary before{true, time.rank, store};
   for (unsigned rule = 1; rule <= 13; ++rule) {
     auto checked = compare(found->second.lower[rule], published, rule);

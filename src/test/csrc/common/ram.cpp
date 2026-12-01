@@ -237,20 +237,6 @@ InputReader *SimMemory::createInputReader(const char *image) {
   return new FileReader(image);
 }
 
-void SimMemory::display_stats() {
-#ifdef FUZZING
-  uint64_t req_in_range = 0;
-  auto const img_indices = get_img_size() / sizeof(uint64_t);
-  for (auto index: accessed_indices) {
-    if (index < img_indices) {
-      req_in_range++;
-    }
-  }
-  auto req_all = accessed_indices.size();
-  printf("SimMemory: img_size %lu, req_all %lu, req_in_range %lu\n", img_indices, req_all, req_in_range);
-#endif // FUZZING
-}
-
 MmapMemory::MmapMemory(const char *image, uint64_t n_bytes) : SimMemory(n_bytes) {
   // Sparse ELF pages belong to this workload, including for non-ELF images.
   clearElfSparseMemory();
@@ -409,10 +395,9 @@ uint64_t &MmapMemoryWithFootprints::at(uint64_t index) {
 }
 
 FootprintsMemory::FootprintsMemory(const char *footprints_name, uint64_t n_bytes)
-    : SimMemory(n_bytes), reader(createInputReader(footprints_name)), n_accessed(0) {
+    : SimMemory(n_bytes), reader(createInputReader(footprints_name)) {
   clearElfSparseMemory();
   printf("The image is %s\n", footprints_name);
-  add_callback([this](uint64_t, uint64_t) { this->on_access(this->n_accessed / sizeof(uint64_t)); });
 }
 
 FootprintsMemory::~FootprintsMemory() {
@@ -426,7 +411,6 @@ uint64_t &FootprintsMemory::at(uint64_t index) {
     for (auto &cb: callbacks) {
       cb(index, value);
     }
-    n_accessed += sizeof(uint64_t);
   }
   return ram[index];
 }

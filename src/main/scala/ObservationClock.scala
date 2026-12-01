@@ -31,9 +31,6 @@ object ObservationClock {
     finally source = previous
   }
 
-  def withSource[T](cycle: UInt)(body: => T): T =
-    scopedSource(Source(cycle, None, false, None))(body)
-
   def withSource[T](
     cycle: UInt,
     hartId: UInt,

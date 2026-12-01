@@ -1,11 +1,11 @@
-# Incremental RVWMO checking
+# Incremental Nanhu RVWMO checking
 
-The checker keeps instruction identity, reference execution and memory-order
-validation separate. `HostSession` owns independent per-hart references over
-shared, independently initialized GlobalMem. `ObservationSession` accepts
-source observations and architectural retirement snapshots; `Checker` owns
-LocalMem, timed memory snapshots and PPO summaries. Accepted input or successful
-reference execution is not a final verification result.
+The generated DPI events enter `Runtime`, which keeps instruction identity,
+independent per-hart reference execution and memory-order validation separate.
+`Checker` owns LocalMem, timed memory snapshots and PPO summaries over shared,
+independently initialized GlobalMem. Accepted input or successful reference
+execution is not a final verification result. The separate typed-event session,
+public wire ABI and external-core adapters are not part of this checkout.
 
 ## Retired stores and early load checking
 
@@ -23,22 +23,10 @@ Address, read-source, fence and register-dependency summaries still advance.
 Otherwise the checker evaluates the applicable summaries and retains unresolved
 constraints. A missing timestamp alone does not establish an inversion.
 
-A load can complete its value check before a supplying local store publishes
-only when its source prefix is certified complete. `ObservationSession` closes
-whole source cycles and prevents a pending earlier memory event from being
-overtaken. It passes that certificate into the load snapshot. A local store whose
-publication is absent from that complete prefix is known to publish after the
-sample, even though its exact future rank is unavailable. The model selects the latest eligible
-local byte version, and PPO keeps the store's strict lower-bound obligation
-after the load snapshot is released. Contradictory later publication is rejected.
-
-Direct `Checker`/`Memory` callers default to no closed-prefix certificate.
-They retain the conservative wait unless they independently establish the same
-ordering contract. The existing Nanhu `Runtime` uses that default; it must not
-infer completeness merely from not having received a publication packet.
-Candidate bytes may advance a reference before final source verification, but
-load acceptance still requires independent source-store audit and PPO/value
-checks. DUT load results never initialize expected reference bytes.
+Load acceptance still requires independent source-store audit and PPO/value
+checks. Direct Checker and Memory calls cannot infer a complete source prefix
+merely from not having received a publication. DUT load results never initialize
+expected reference bytes.
 
 On the direct Nanhu Runtime path, `DiffStoreLocalEvent` stages a scalar RAM
 store's identity and DUT bytes for comparison only. At retirement the matching
@@ -57,30 +45,13 @@ cycle. The retiring instruction uses its saved data-load snapshot. Fetch and
 page-table reads use a four-cycle byte history and the hart's audited local
 stores to preserve the earlier reference view while GlobalMem advances.
 
-## Coalesced publication
+## Store-buffer publication groups
 
-`StorePublishEvent` can carry several logical stores under an explicit
-`coalesced_program_order` producer certificate. All members belong to one hart
-and epoch and first become externally visible as one complete, indivisible
-physical effect at a qualified source point. The producer supplies every
-member, including stores whose bytes are completely overwritten, and the final
-writer of each enabled byte.
-
-The semantic consumer validates the full member list, byte-mask union and
-final byte values against LocalStore records. It then linearizes members in
-program order, reserving one consecutive rank per member before the next
-memory effect. These are model ranks within the certified group, not separate
-hardware timestamps. GlobalMem is updated by final byte writer; all logical
-members retain independent reference-audit and PPO duties. Omitting a fully
-overwritten member cannot discharge its outstanding publication obligation.
-
-An uncertified merged effect is unsupported; an ambiguous cross-producer tie
-remains incomplete. Current independent-effect groups accept single-store
-publications only. The optional C wire ABI v1 still transports one store per
-publication; multi-member support is in the typed C++ event/session interface.
-BOOM's typed adapter entry requires the same certificate. Its current native
-RTL decoder emits individual DCache writes and does not invent merged groups.
-Nanhu's direct Runtime retains its existing group/member/byte-writer path.
+Nanhu Runtime retains the group/member/byte-writer path from its generated
+Sbuffer events. Logical stores keep independent REF audit and PPO obligations;
+a physical publication is validated against its complete member identities and
+byte writers. Missing members or unresolved publication obligations cannot be
+discarded to obtain a passing result.
 
 ## Retention and finalization
 
@@ -116,14 +87,12 @@ This does **not** ignore any already observed operation or turn an unsupported
 instruction into success. It deliberately does not claim that every L1/L2,
 store-buffer, CHI or transport producer has become physically idle, so a later
 producer event remains outside the checked prefix. A caller must expose this
-scope explicitly and never equate `PassObserved` with the full `Pass` contract
-from `HostSession::final_report()`. For a whole-run verdict, adapters still
-need independent physical-idle and fully-delivered evidence for every required
-producer before calling `HostSession::drain_producer` and `finalize`.
+scope explicitly and must not interpret it as full physical-drain
+certification. No absent physical-idle evidence is invented by the Runtime.
 
 ## Optional LinkNan observed-prefix semantic sidecar
 
-The legacy `Runtime` owns an independent, read-only export after
+`Runtime` owns an independent, read-only export after
 `DIFFTEST_S_OBSERVED_PREFIX=1` produces `RVWMO_PREFIX_FINAL_V1`. Set
 `DIFFTEST_S_SEMANTIC_OUTPUT` to an absolute per-case file path; the writer
 exclusively creates it without replacing any existing case artifact. Set
@@ -165,31 +134,7 @@ run ID, completeness, and closed-through cycle. Consumers must match this
 checker-issued attestation to the real file and pinned build/layout provenance;
 a self-declared `complete:true` sidecar alone is not trusted.
 
-## Optional SFUZZ semantic interaction tap
-
-`ObservationSession::set_semantic_event_observer` installs an optional
-read-only callback **before** source submission. It observes source-closed raw
-`RuntimeEvent` references only after the semantic consumer accepts them;
-callbacks must copy or synchronously serialize, not retain the reference.
-The hook covers LoadSample, LocalStore, StorePublish, InstructionRetire,
-InstructionCancelAttempt and InstructionSquash. An observer exception disables
-feedback but does not change the checker verdict. The host can supply this
-callback through `HostSessionConfiguration::semantic_event_observer`.
-
-The output is provisional until `HostSession::finalize` succeeds and
-`semantic_feedback_publishable()` is true. Only then can the adapter publish
-its case-local artifact using `semantic_source_watermarks()` and
-`semantic_completed_cycle()`. The adapter must join each load sample to its
-**final retired attempt**, exclude canceled/squashed work, and keep a
-coalesced store publication as one transaction with all its member identities.
-Its original `SourcePosition` is not a checker global-order rank or host
-callback order. The adapter must separately prove post-TLB physical addresses
-and the reset epoch/clock/phase mapping to any RTL functional-point window;
-this generic checker does not invent that mapping. No certification means
-feedback is unavailable, not a zero interaction score or a different verdict.
-
-
-### Clean Sbuffer refill bytes and simultaneous-access coverage
+## Clean Sbuffer refill bytes and simultaneous-access coverage
 
 A physical Sbuffer publication may include clean refill bytes in its mask.
 Those bytes have no store writer UID and are excluded from simultaneous

@@ -27,26 +27,6 @@ object Validate {
     module.in := bundles
     module.out
   }
-
-  implicit class ValidateHelper(bundle: Valid[DifftestBundle]) {
-    def inheritFrom(parent: Valid[DifftestBundle]): Unit = {
-      bundle.valid := parent.valid
-      bundle.bits.asInstanceOf[DiffTestIsInherited].inheritFrom(parent.bits)
-    }
-    def supportsSquashBase: Bool = bundle.bits.supportsSquashBase
-    def supportsSquash(base: Valid[DifftestBundle]): Bool = bundle.bits.supportsSquash(base.bits)
-    def squash(base: Valid[DifftestBundle]): Valid[DifftestBundle] = {
-      if (!bundle.bits.bits.hasValid) {
-        WireInit(Mux(bundle.valid, bundle, base))
-      } else {
-        val gen = bundle.bits.squash(base.bits)
-        val squashed = WireInit(0.U.asTypeOf(chiselTypeOf(bundle)))
-        squashed.bits := gen
-        squashed.valid := gen.bits.getValid
-        squashed
-      }
-    }
-  }
 }
 
 class Validator(bundles: Seq[DifftestBundle], config: GatewayConfig) extends Module {

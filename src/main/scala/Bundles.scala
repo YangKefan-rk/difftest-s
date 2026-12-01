@@ -207,20 +207,8 @@ class ArchIntRegState extends DifftestBaseBundle {
   }
 }
 
-class ArchFpRegState extends ArchIntRegState {
-  override def names: Seq[String] = Seq(
-    "ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7", "fs0", "fs1", "fa0", "fa1", "fa2", "fa3", "fa4", "fa5",
-    "fa6", "fa7", "fs2", "fs3", "fs4", "fs5", "fs6", "fs7", "fs8", "fs9", "fs10", "fs11", "ft8", "ft9", "ft10", "ft11",
-  )
-}
-
 class ArchVecRegState extends DifftestBaseBundle {
   val value = Vec(64, UInt(64.W))
-}
-
-class ArchDelayedUpdate(val numElements: Int) extends DifftestBaseBundle with HasValid with HasAddress {
-  val data = UInt(64.W)
-  val nack = Bool()
 }
 
 class VecCSRState extends DifftestBaseBundle {
@@ -421,23 +409,6 @@ class ScEvent extends DifftestBaseBundle with HasValid {
   val success = Bool()
 }
 
-class RunaheadEvent extends DifftestBaseBundle with HasValid {
-  val branch = Bool()
-  val may_replay = Bool()
-  val pc = UInt(64.W)
-  val checkpoint_id = UInt(64.W)
-}
-
-class RunaheadCommitEvent extends DifftestBaseBundle with HasValid {
-  val pc = UInt(64.W)
-}
-
-class RunaheadRedirectEvent extends DifftestBaseBundle with HasValid {
-  val pc = UInt(64.W) // for debug only
-  val target_pc = UInt(64.W) // for debug only
-  val checkpoint_id = UInt(64.W)
-}
-
 class NonRegInterruptPendingEvent extends DifftestBaseBundle with HasValid {
   val platformIRPMeipValid = Bool()
   val platformIRPMeip = Bool()
@@ -467,30 +438,6 @@ class NonRegInterruptPendingEvent extends DifftestBaseBundle with HasValid {
   val softwareSeip = Bool()
   val csrReadSnapshotValid = Bool()
   val csrReadSnapshotFlush = Bool()
-}
-class MhpmeventOverflowEvent extends DifftestBaseBundle with HasValid {
-  val mhpmeventOverflow = UInt(64.W)
-}
-
-class TraceInfo extends DifftestBaseBundle with HasValid {
-  val in_replay = Bool()
-  val trace_head = UInt(16.W)
-  val trace_size = UInt(16.W)
-}
-
-class CriticalErrorEvent extends DifftestBaseBundle with HasValid {
-  val criticalError = Bool()
-}
-
-class AIAEvent extends DifftestBaseBundle with HasValid {
-  val mtopei = UInt(64.W)
-  val stopei = UInt(64.W)
-  val vstopei = UInt(64.W)
-  val hgeip = UInt(64.W)
-}
-
-class SyncCustomMflushpwrEvent extends DifftestBaseBundle with HasValid {
-  val l2FlushDone = Bool()
 }
 
 class VecFofExcpSyncEvent extends DifftestBaseBundle with HasValid {

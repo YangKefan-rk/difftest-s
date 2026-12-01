@@ -19,20 +19,10 @@
 #include "elfloader.h"
 #include "ram.h"
 #include <algorithm>
-#include <cstring>
-#include <vector>
 
 namespace {
 GlobalMem memory;
 uint64_t initialization_generation = 0;
-#ifdef ENABLE_STORE_LOG
-bool store_log_enabled = false;
-struct StoreUndo {
-  uint64_t address;
-  uint8_t byte;
-};
-std::vector<StoreUndo> store_log;
-#endif
 } // namespace
 
 GlobalMem &global_memory() {
@@ -48,7 +38,7 @@ void init_globalmem() {
   const uint64_t generation = initialization_generation;
   simMemory->clone_on_demand(
       [generation](uint64_t offset, void *source, size_t size) {
-        // Footprint callbacks can outlive one fuzzing session, never its generation.
+        // Ignore footprint callbacks registered for an earlier initialization.
         if (generation == initialization_generation && !memory.write(PMEM_BASE + offset, source, size))
           panic("GlobalMem initialization range is invalid");
       },
@@ -79,10 +69,6 @@ void init_globalmem() {
 void globalmem_finish() {
   ++initialization_generation;
   memory.reset();
-#ifdef ENABLE_STORE_LOG
-  store_log.clear();
-  store_log_enabled = false;
-#endif
 }
 
 bool in_pmem(uint64_t address) {
@@ -101,29 +87,7 @@ void update_globalmem(uint64_t address, const void *source, uint64_t mask, int s
   for (int byte = 0; byte < size; ++byte) {
     if (!((mask >> byte) & 1))
       continue;
-#ifdef ENABLE_STORE_LOG
-    if (store_log_enabled) {
-      uint8_t before;
-      read_globalmem(address + byte, &before, 1);
-      store_log.push_back({address + byte, before});
-    }
-#endif
     if (!memory.write(address + byte, bytes + byte, 1))
       panic("GlobalMem masked write failed");
   }
 }
-
-#ifdef ENABLE_STORE_LOG
-void globalmem_set_store_log(bool enabled) {
-  store_log_enabled = enabled;
-}
-void globalmem_store_log_reset() {
-  store_log.clear();
-}
-void globalmem_store_log_restore() {
-  for (auto it = store_log.rbegin(); it != store_log.rend(); ++it)
-    if (!memory.write(it->address, &it->byte, 1))
-      panic("GlobalMem undo range is invalid");
-  store_log.clear();
-}
-#endif

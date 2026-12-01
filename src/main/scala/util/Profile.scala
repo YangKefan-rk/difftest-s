@@ -20,26 +20,11 @@ import difftest.common.FileControl
 import org.json4s.DefaultFormats
 import org.json4s.native._
 
-import java.nio.file.{Files, Paths}
-
-// Note: json4s seems to load integers with BigInt. We may need to convert them into int if necessary
-
 case class BundleProfile(
   className: String,
   classArgs: Map[String, Any],
   delay: Int,
-) {
-  def toBundle: DifftestBundle = {
-    val constructor = Class.forName(className).getConstructors()(0)
-    val args = constructor.getParameters.map { param =>
-      (classArgs(param.getName), param.getType.getName) match {
-        case (arg: BigInt, "int") => arg.toInt
-        case (arg, _)             => arg
-      }
-    }
-    constructor.newInstance(args: _*).asInstanceOf[DifftestBundle]
-  }
-}
+)
 
 case class DifftestProfile(
   cpu: String,
@@ -57,21 +42,6 @@ object DifftestProfile {
     val nBundles = if (numCores > 0) bundles.length / numCores else 0
     val bundleProfiles = bundles.take(nBundles).map { case (b, d) => BundleProfile.fromBundle(b, d) }
     DifftestProfile(cpu, numCores, bundleProfiles)
-  }
-
-  def fromJson(filename: String): DifftestProfile = {
-    val profileStr = new String(Files.readAllBytes(Paths.get(filename)))
-    val profiles = JsonMethods.parse(profileStr).extract(DefaultFormats, manifest[Map[String, Any]])
-    val cpu = profiles("cpu").asInstanceOf[String]
-    val numCores = profiles("numCores").asInstanceOf[BigInt].toInt
-    val bundles = profiles("bundles").asInstanceOf[List[Map[String, Any]]].map { bundleProfileMap =>
-      BundleProfile(
-        bundleProfileMap("className").asInstanceOf[String],
-        bundleProfileMap("classArgs").asInstanceOf[Map[String, Any]],
-        bundleProfileMap("delay").asInstanceOf[BigInt].toInt,
-      )
-    }
-    DifftestProfile(cpu, numCores, bundles)
   }
 }
 

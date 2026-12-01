@@ -580,10 +580,6 @@ Emulator::~Emulator() {
 
   display_trapinfo();
 
-#ifndef CONFIG_NO_DIFFTEST
-  stats.update(difftest[0]->dut);
-#endif // CONFIG_NO_DIFFTEST
-
 #ifdef DUT_CLEAN
   bool do_clean_job = (args.enable_fork && im_main) || !args.enable_fork;
   if (do_clean_job) {
@@ -595,7 +591,6 @@ Emulator::~Emulator() {
   }
 #endif
 
-  simMemory->display_stats();
   delete simMemory;
   simMemory = nullptr;
 
@@ -712,7 +707,7 @@ inline void Emulator::single_cycle() {
 
 #if VM_TRACE == 1
   if (args.enable_waveform) {
-#if !defined(CONFIG_NO_DIFFTEST) && !defined(CONFIG_DIFFTEST_SQUASH)
+#ifndef CONFIG_NO_DIFFTEST
     uint64_t cycle = difftest[0]->get_trap_event()->cycleCnt;
 #else
     static uint64_t cycle = -1UL;
@@ -826,9 +821,6 @@ int Emulator::tick() {
 
   if (exceed_cycle_limit) {
     trapCode = STATE_LIMIT_EXCEEDED;
-#ifdef FUZZER_LIB
-    stats.exit_code = SimExitCode::exceed_limit;
-#endif // FUZZER_LIB
     return trapCode;
   }
 
@@ -838,9 +830,6 @@ int Emulator::tick() {
     auto trap = difftest[i]->get_trap_event();
     if (trap->instrCnt >= core_max_instr[i]) {
       trapCode = STATE_LIMIT_EXCEEDED;
-#ifdef FUZZER_LIB
-      stats.exit_code = SimExitCode::exceed_limit;
-#endif // FUZZER_LIB
       return trapCode;
     }
   }
@@ -995,15 +984,6 @@ int Emulator::tick() {
   trapCode = difftest_nstep(step, args.enable_diff);
 
   if (trapCode != STATE_RUNNING) {
-#ifdef FUZZER_LIB
-    if (trapCode == STATE_GOODTRAP) {
-      stats.exit_code = SimExitCode::good_trap;
-    } else if (trapCode != STATE_FUZZ_COND && trapCode != STATE_SIM_EXIT) {
-      stats.exit_code = SimExitCode::bad_trap;
-    } else if (stats.exit_code == SimExitCode::unknown) {
-      stats.exit_code = SimExitCode::bad_trap;
-    }
-#endif
     return trapCode;
   }
 #endif // CONFIG_NO_DIFFTEST

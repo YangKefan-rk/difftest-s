@@ -21,7 +21,6 @@
 #include "globalmem.h"
 #include "ram.h"
 #include "spikedasm.h"
-#include "store_audit_fifo.h"
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -32,9 +31,6 @@
 #include "rvwmo/source_boundary.h"
 #endif
 #endif
-#if defined(CONFIG_DIFFTEST_SQUASH) && !defined(CONFIG_PLATFORM_FPGA)
-#include "svdpi.h"
-#endif // CONFIG_DIFFTEST_SQUASH && !CONFIG_PLATFORM_FPGA
 #ifdef CONFIG_DIFFTEST_PERFCNT
 #include "perf.h"
 #endif // CONFIG_DIFFTEST_PERFCNT
@@ -186,7 +182,7 @@ bool is_pending_csr_write(uint32_t instruction) {
 int difftest_init() {
   assert(difftest == nullptr);
 #if NUM_CORES > 1
-  // A fuzzing process may initialize several independent DUT runs.
+  // A simulator process may initialize several independent DUT runs.
   rvwmo::UcRamProfile uc_profile;
   const auto configured_uc = rvwmo::native_uc_profile_from_environment(uc_profile);
   if (!configured_uc) uc_profile = {};
@@ -380,40 +376,6 @@ void difftest_finish() {
 #endif
 }
 
-#if defined(CONFIG_DIFFTEST_SQUASH) && !defined(CONFIG_PLATFORM_FPGA)
-svScope squashScope;
-void set_squash_scope() {
-  squashScope = svGetScope();
-}
-
-extern "C" void set_squash_enable(int enable);
-void difftest_squash_enable(int enable) {
-  if (squashScope == NULL) {
-    printf("Error: Could not retrieve squash scope, set first\n");
-    assert(squashScope);
-  }
-  svSetScope(squashScope);
-  set_squash_enable(enable);
-}
-#endif // CONFIG_DIFFTEST_SQUASH && !CONFIG_PLATFORM_FPGA
-
-#ifdef CONFIG_DIFFTEST_REPLAY
-svScope replayScope;
-void set_replay_scope() {
-  replayScope = svGetScope();
-}
-
-extern "C" void set_replay_head(int head);
-void difftest_replay_head(int head) {
-  if (replayScope == NULL) {
-    printf("Error: Could not retrieve replay scope, set first\n");
-    assert(replayScope);
-  }
-  svSetScope(replayScope);
-  set_replay_head(head);
-}
-#endif // CONFIG_DIFFTEST_REPLAY
-
 Difftest::Difftest(int coreid) : id(coreid) {
   external_fetch_af_enabled = external_fetch_af_config;
   if (external_fetch_af_enabled) {
@@ -421,9 +383,6 @@ Difftest::Difftest(int coreid) : id(coreid) {
          "(+DIFFTEST_EXTERNAL_FETCH_AF=1); untagged AFs remain strict\n", id);
   }
   state = new DiffState();
-#ifdef CONFIG_DIFFTEST_REPLAY
-  state_ss = (DiffState *)malloc(sizeof(DiffState));
-#endif // CONFIG_DIFFTEST_REPLAY
 }
 
 Difftest::~Difftest() {
@@ -432,112 +391,13 @@ Difftest::~Difftest() {
   if (proxy) {
     delete proxy;
   }
-#ifdef CONFIG_DIFFTEST_REPLAY
-  free(state_ss);
-  if (proxy_reg_ss) {
-    free(proxy_reg_ss);
-  }
-#endif // CONFIG_DIFFTEST_REPLAY
 }
-
 
 void Difftest::update_nemuproxy(int coreid, size_t ram_size = 0) {
   proxy = new REF_PROXY(coreid, ram_size);
-#ifdef CONFIG_DIFFTEST_REPLAY
-  proxy_reg_size = proxy->get_reg_size();
-  proxy_reg_ss = (uint8_t *)malloc(proxy_reg_size);
-#endif // CONFIG_DIFFTEST_REPLAY
 }
-
-#ifdef CONFIG_DIFFTEST_REPLAY
-bool Difftest::can_replay() {
-  auto info = dut->trace_info;
-  return info.valid && !info.in_replay && info.trace_size > 1;
-}
-
-bool Difftest::in_replay_range() {
-  auto info = dut->trace_info;
-  if (!info.valid || !info.in_replay || info.trace_size > 1)
-    return false;
-  int pos = info.trace_head;
-  int head = replay_status.trace_head;
-  int tail = (head + replay_status.trace_size - 1) % CONFIG_DIFFTEST_REPLAY_SIZE;
-  if (tail < head) { // consider ring queue
-    return (pos <= tail) || (pos >= head);
-  } else {
-    return (pos >= head) && (pos <= tail);
-  }
-}
-
-void Difftest::replay_snapshot() {
-  memcpy(state_ss, state, sizeof(DiffState));
-  memcpy(proxy_reg_ss, &proxy->regs_int, proxy_reg_size);
-  proxy->ref_csrcpy(squash_csr_buf, REF_TO_DUT);
-  proxy->ref_store_log_reset();
-  proxy->set_store_log(true);
-  globalmem_store_log_reset();
-  globalmem_set_store_log(true);
-}
-
-void Difftest::do_replay() {
-  auto info = dut->trace_info;
-  replay_status.in_replay = true;
-  replay_status.trace_head = info.trace_head;
-  replay_status.trace_size = info.trace_size;
-  memcpy(state, state_ss, sizeof(DiffState));
-  memcpy(&proxy->regs_int, proxy_reg_ss, proxy_reg_size);
-  proxy->ref_regcpy(&proxy->regs_int, DUT_TO_REF, false);
-  proxy->ref_csrcpy(squash_csr_buf, DUT_TO_REF);
-  proxy->ref_store_log_restore();
-  globalmem_store_log_restore();
-  difftest_replay_head(info.trace_head);
-  // clear buffered queue
-#ifdef CONFIG_DIFFTEST_STOREEVENT
-  while (!store_event_queue.empty())
-    store_event_queue.pop();
-#endif // CONFIG_DIFFTEST_STOREEVENT
-#if defined(CONFIG_DIFFTEST_LOADEVENT) && defined(CONFIG_DIFFTEST_SQUASH)
-  while (!load_event_queue.empty())
-    load_event_queue.pop();
-#endif
-}
-#endif // CONFIG_DIFFTEST_REPLAY
 
 int Difftest::step() {
-#ifdef CONFIG_DIFFTEST_REPLAY
-  static int replay_step = 0;
-  if (replay_status.in_replay) {
-    if (!in_replay_range()) {
-      return 0;
-    } else {
-      replay_step++;
-      if (replay_step > replay_status.trace_size) {
-        Info("*** DUT run out of replay range, failed to get error location ***\n");
-        return 1;
-      }
-    }
-  }
-  bool canReplay = can_replay();
-  if (canReplay) {
-    replay_snapshot();
-  } else {
-    proxy->set_store_log(false);
-    globalmem_set_store_log(false);
-  }
-  int ret = check_all();
-  if (ret && canReplay) {
-    Info("\n**** Start replay for more accurate error location ****\n");
-    do_replay();
-    return 0;
-  } else {
-    return ret;
-  }
-#else
-  return check_all();
-#endif // CONFIG_DIFFTEST_REPLAY
-}
-
-inline int Difftest::check_all() {
   progress = false;
   load_mismatch = false;
   access_fault_skipped = false;
@@ -552,12 +412,6 @@ inline int Difftest::check_all() {
   store_event_record();
 #endif
 
-#ifdef CONFIG_DIFFTEST_SQUASH
-#ifdef CONFIG_DIFFTEST_LOADEVENT
-  load_event_record();
-#endif // CONFIG_DIFFTEST_LOADEVENT
-#endif // CONFIG_DIFFTEST_SQUASH
-
 #ifdef DEBUG_GLOBALMEM
   if (do_global_memory_update()) {
     return 1;
@@ -568,7 +422,7 @@ inline int Difftest::check_all() {
   if (cmo_inval_event_record()) return 1;
 #endif // CONFIG_DIFFTEST_CMOINVALEVENT
 
-#if NUM_CORES > 1 && defined(CONFIG_DIFFTEST_TLBEVENT) && !defined(CONFIG_DIFFTEST_SQUASH)
+#if NUM_CORES > 1 && defined(CONFIG_DIFFTEST_TLBEVENT)
   tlb_event_record();
 #endif
 
@@ -598,7 +452,7 @@ inline int Difftest::check_all() {
   }
 #endif
 
-#if defined(DEBUG_L1TLB) && !(NUM_CORES > 1 && defined(CONFIG_DIFFTEST_TLBEVENT) && !defined(CONFIG_DIFFTEST_SQUASH))
+#if defined(DEBUG_L1TLB) && !(NUM_CORES > 1 && defined(CONFIG_DIFFTEST_TLBEVENT))
   if (do_l1tlb_check()) {
     return 1;
   }
@@ -654,7 +508,7 @@ inline int Difftest::check_all() {
     dut->event.valid = 0;
     dut->commit[0].valid = 0;
   } else {
-#if !defined(BASIC_DIFFTEST_ONLY) && !defined(CONFIG_DIFFTEST_SQUASH)
+#ifndef BASIC_DIFFTEST_ONLY
     if (dut->commit[0].valid) {
       dut_commit_first_pc = dut->commit[0].pc;
       ref_commit_first_pc = proxy->pc;
@@ -672,14 +526,12 @@ inline int Difftest::check_all() {
         // only fof loads (opcode=0x07, mop=00, lumop=10000) should trigger sync
         if ((dut->commit[i].instr & 0x1f0007f) == 0x1000007) do_vec_fof_sync();
 #endif
-#ifndef CONFIG_DIFFTEST_SQUASH
         load_mismatch |= do_load_check(i);
 #if NUM_CORES == 1
         if (do_store_check()) {
           return 1;
         }
 #endif
-#endif // CONFIG_DIFFTEST_SQUASH
         dut->commit[i].valid = 0;
         num_commit += 1 + dut->commit[i].nFused;
       }
@@ -716,17 +568,8 @@ inline int Difftest::check_all() {
       || interrupt_mismatch || csr_snapshot_mismatch
 #endif
   ) {
-#ifdef FUZZING
-    if (!load_mismatch && in_disambiguation_state()) {
-      Info("Mismatch detected with a disambiguation state at pc = 0x%lx.\n", dut->trap.pc);
-      return 0;
-    }
-#endif
     display();
     proxy->display(dut);
-#ifdef FUZZER_LIB
-    stats.exit_code = SimExitCode::difftest;
-#endif // FUZZER_LIB
     return 1;
   }
 
@@ -840,27 +683,6 @@ void Difftest::do_exception() {
   }
 #endif
 
-#ifdef FUZZING
-  static uint64_t lastExceptionPC = 0xdeadbeafUL;
-  static int sameExceptionPCCount = 0;
-  if (dut->event.exceptionPC == lastExceptionPC) {
-    if (sameExceptionPCCount >= 5) {
-      Info("Found infinite loop at exception_pc %lx. Exiting.\n", dut->event.exceptionPC);
-      dut->trap.hasTrap = 1;
-      dut->trap.code = STATE_FUZZ_COND;
-#ifdef FUZZER_LIB
-      stats.exit_code = SimExitCode::exception_loop;
-#endif // FUZZER_LIB
-      return;
-    }
-    sameExceptionPCCount++;
-  }
-  if (!sameExceptionPCCount && dut->event.exceptionPC != lastExceptionPC) {
-    sameExceptionPCCount = 0;
-  }
-  lastExceptionPC = dut->event.exceptionPC;
-#endif // FUZZING
-
   progress = true;
 }
 
@@ -913,18 +735,6 @@ int Difftest::do_instr_commit(int i) {
                      dut->commit[i].lqIdx, dut->commit[i].sqIdx, dut->commit[i].robIdx, dut->commit[i].isLoad,
                      dut->commit[i].isStore);
 
-#ifdef FUZZING
-  // isExit
-  if (dut->commit[i].special & 0x2) {
-    dut->trap.hasTrap = 1;
-    dut->trap.code = STATE_SIM_EXIT;
-#ifdef FUZZER_LIB
-    stats.exit_code = SimExitCode::sim_exit;
-#endif // FUZZER_LIB
-    return 0;
-  }
-#endif // FUZZING
-
   progress = true;
   update_last_commit();
 
@@ -976,7 +786,7 @@ int Difftest::do_instr_commit(int i) {
 #endif
   if ((dut->commit[i].skip && !independently_execute_uc) ||
       (DEBUG_MODE_SKIP(dut->commit[i].valid, dut->commit[i].pc, dut->commit[i].inst))) {
-#if NUM_CORES > 1 && defined(CONFIG_DIFFTEST_TLBEVENT) && !defined(CONFIG_DIFFTEST_SQUASH)
+#if NUM_CORES > 1 && defined(CONFIG_DIFFTEST_TLBEVENT)
     pending_translations[dut->commit[i].tlbId].clear();
 #endif
 #ifdef CONFIG_DIFFTEST_NONREGINTERRUPTPENDINGEVENT
@@ -1004,7 +814,7 @@ int Difftest::do_instr_commit(int i) {
   }
 #endif
 
-#if NUM_CORES > 1 && defined(CONFIG_DIFFTEST_TLBEVENT) && !defined(CONFIG_DIFFTEST_SQUASH)
+#if NUM_CORES > 1 && defined(CONFIG_DIFFTEST_TLBEVENT)
   assert(dut->commit[i].tlbId < (1 << 10));
   active_translations.swap(pending_translations[dut->commit[i].tlbId]);
   pending_translations[dut->commit[i].tlbId].clear();
@@ -1026,7 +836,7 @@ int Difftest::do_instr_commit(int i) {
   // when there's a fused instruction, let proxy execute more instructions.
   int result = 0;
   for (int j = 0; j < dut->commit[i].nFused + 1; j++) {
-#if NUM_CORES > 1 && !defined(CONFIG_DIFFTEST_SQUASH) && !defined(BASIC_DIFFTEST_ONLY)
+#if NUM_CORES > 1 && !defined(BASIC_DIFFTEST_ONLY)
     // ponytail: only trust committed fence.i; general self-modifying code needs fetch-time tracking.
     if (j == 0 && dut->commit[i].nFused == 0 && (commit_instr & 0x707f) == 0x100f) {
       if (proxy->exec_fence_i(commit_pc, commit_instr)) {
@@ -1047,7 +857,7 @@ int Difftest::do_instr_commit(int i) {
 #else
     proxy->ref_exec(1);
 #endif
-#if NUM_CORES > 1 && defined(CONFIG_DIFFTEST_TLBEVENT) && !defined(CONFIG_DIFFTEST_SQUASH)
+#if NUM_CORES > 1 && defined(CONFIG_DIFFTEST_TLBEVENT)
     if (tlb_mismatch) {
       result = 1;
       break;
@@ -1073,16 +883,9 @@ int Difftest::do_instr_commit(int i) {
       }
     }
 #endif
-#ifdef CONFIG_DIFFTEST_SQUASH
-    commit_stamp = (commit_stamp + 1) % CONFIG_DIFFTEST_SQUASH_STAMPSIZE;
-    load_mismatch |= do_load_check(i);
-    if (do_store_check()) {
-      return 1;
-    }
-#endif // CONFIG_DIFFTEST_SQUASH
   }
 
-#if NUM_CORES > 1 && defined(CONFIG_DIFFTEST_TLBEVENT) && !defined(CONFIG_DIFFTEST_SQUASH)
+#if NUM_CORES > 1 && defined(CONFIG_DIFFTEST_TLBEVENT)
   if (check_tlb) {
     proxy->set_tlb_check(nullptr, nullptr);
   }
@@ -1165,43 +968,27 @@ int Difftest::do_load_check(int i) {
 
 int Difftest::do_store_check() {
 #ifdef CONFIG_DIFFTEST_STOREEVENT
-  using difftest_detail::StoreAuditAction;
-  const auto readiness = [&](const DifftestStoreEvent &store_event) {
-#ifdef CONFIG_DIFFTEST_SQUASH
-    if (store_event.stamp != commit_stamp)
-      return StoreAuditAction::Wait;
-#else
-    (void)store_event;
-#endif // CONFIG_DIFFTEST_SQUASH
-    return StoreAuditAction::Consume;
-  };
-  const auto audit = [&](const DifftestStoreEvent &store_event) {
-    auto addr = store_event.addr;
-    auto data = store_event.data;
-    auto mask = store_event.mask;
+  while (!store_event_queue.empty()) {
+    const auto &store_event = store_event_queue.front();
+    auto ref_addr = store_event.addr;
+    auto ref_data = store_event.data;
+    auto ref_mask = store_event.mask;
 
-    if (proxy->store_commit(&addr, &data, &mask)) {
-#ifdef FUZZING
-      if (in_disambiguation_state()) {
-        Info("Store mismatch detected with a disambiguation state at pc = 0x%lx.\n", dut->trap.pc);
-        return StoreAuditAction::Wait;
-      }
-#endif
-      uint64_t pc = store_event.pc;
+    if (proxy->store_commit(&ref_addr, &ref_data, &ref_mask)) {
+      uint64_t ref_pc = store_event.pc;
       display();
 
       Info("\n==============  Store Commit Event (Core %d)  ==============\n", this->id);
-      proxy->get_store_event_other_info(&pc);
+      proxy->get_store_event_other_info(&ref_pc);
       Info("Mismatch for store commits \n");
-      Info("  REF commits addr 0x%016lx, data 0x%016lx, mask 0x%04x, pc 0x%016lx\n", addr, data, mask, pc);
+      Info("  REF commits addr 0x%016lx, data 0x%016lx, mask 0x%04x, pc 0x%016lx\n", ref_addr, ref_data, ref_mask, ref_pc);
       Info("  DUT commits addr 0x%016lx, data 0x%016lx, mask 0x%04x, pc 0x%016lx, robidx 0x%x\n", store_event.addr,
            store_event.data, store_event.mask, store_event.pc, store_event.robidx);
 
-      return StoreAuditAction::Error;
+      return 1;
     }
-    return StoreAuditAction::Consume;
-  };
-  return difftest_detail::drain_store_audit_fifo(store_event_queue, readiness, audit);
+    store_event_queue.pop();
+  }
 #endif // CONFIG_DIFFTEST_STOREEVENT
   return 0;
 }
@@ -1289,7 +1076,7 @@ r_s2xlate do_s2xlate(Hgatp *hgatp, uint64_t gpaddr) {
   return r_s2;
 }
 
-#if NUM_CORES > 1 && defined(CONFIG_DIFFTEST_TLBEVENT) && !defined(CONFIG_DIFFTEST_SQUASH)
+#if NUM_CORES > 1 && defined(CONFIG_DIFFTEST_TLBEVENT)
 namespace {
 
 using PteRecords = std::vector<std::pair<uint64_t, uint64_t>>;
@@ -1812,19 +1599,6 @@ void Difftest::store_event_record() {
   }
 }
 #endif
-
-#ifdef CONFIG_DIFFTEST_SQUASH
-#ifdef CONFIG_DIFFTEST_LOADEVENT
-void Difftest::load_event_record() {
-  for (int i = 0; i < CONFIG_DIFF_LOAD_WIDTH; i++) {
-    if (dut->load[i].valid) {
-      load_event_queue.push(dut->load[i]);
-      dut->load[i].valid = 0;
-    }
-  }
-}
-#endif // CONFIG_DIFFTEST_LOADEVENT
-#endif // CONFIG_DIFFTEST_SQUASH
 
 #ifdef CONFIG_DIFFTEST_CMOINVALEVENT
 int Difftest::cmo_inval_event_record() {

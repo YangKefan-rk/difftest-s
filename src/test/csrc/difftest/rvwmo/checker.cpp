@@ -205,26 +205,6 @@ CheckResult Checker::verify_store(const OperationId &operation, const MemoryStor
   return accepted_event(poll());
 }
 
-CheckResult Checker::get_expected_load(const OperationId &operation, uint32_t attempt, std::vector<uint8_t> &bytes) {
-  if (!failure_)
-    return failure_;
-  auto found = loads_.find({operation, attempt});
-  if (found == loads_.end())
-    return pending("expected load awaits its observed final-attempt sample");
-  auto error = memory_.resolve_modeled(found->second.snapshot);
-  if (error.find("modeled read awaits") != std::string::npos)
-    return pending(error);
-  if (!error.empty())
-    return remember_failure({CheckStatus::Violation, 0, error});
-  auto result = require_verified_sources(found->second.snapshot);
-  if (!result)
-    return remember_failure(result);
-  bytes.clear();
-  for (const auto &byte: found->second.snapshot.bytes)
-    bytes.push_back(byte.value);
-  return {};
-}
-
 CheckResult Checker::get_reference_candidate_load(const OperationId &operation, uint32_t attempt,
                                                   std::vector<uint8_t> &bytes) {
   if (!failure_)

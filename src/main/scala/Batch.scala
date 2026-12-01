@@ -106,10 +106,6 @@ class BatchEndpoint(bundles: Seq[Valid[DifftestBundle]], config: GatewayConfig) 
   assembler.step_info := step_info
   assembler.step_status := step_status
   assembler.step_enable := step_enable
-  if (config.hasReplay) {
-    val trace_info = in.map(_.bits).filter(_.desiredCppName == "trace_info").head.asInstanceOf[DiffTraceInfo]
-    assembler.step_trace_info.get := trace_info
-  }
   val out = IO(Output(new BatchOutput(param, config)))
   out := assembler.out
 }
@@ -222,14 +218,12 @@ class BatchAssembler(
   val step_info = IO(Input(UInt(param.StepInfoBitLen.W)))
   val step_status = IO(Input(Vec(param.StepGroupSize, new BatchStats(param))))
   val step_enable = IO(Input(Bool()))
-  val step_trace_info = Option.when(config.hasReplay)(IO(Input(new DiffTraceInfo(config))))
   val out = IO(Output(new BatchOutput(param, config)))
 
   val state_data = RegInit(0.U(param.MaxDataBitLen.W))
   val state_info = RegInit(0.U(param.MaxInfoBitLen.W))
   val state_status = RegInit(0.U.asTypeOf(new BatchStats(param)))
   val state_step_cnt = RegInit(0.U(config.stepWidth.W))
-  val state_trace_size = Option.when(config.hasReplay)(RegInit(0.U(config.replayWidth.W)))
 
   // Assemble step data/info into state in 3 stage
   // Stage 1:
@@ -240,12 +234,9 @@ class BatchAssembler(
   val delay_step_info = RegNext(step_info)
   val delay_step_status = RegNext(step_status)
   val delay_step_enable = RegNext(step_enable)
-  val delay_step_trace_info = Option.when(config.hasReplay)(RegNext(step_trace_info.get))
   val data_bytes_avail = param.MaxDataByteLen.U -& state_status.data_bytes
   // Always leave space for BatchFinish, use MaxInfoSize - 1
   val info_size_avail = (param.MaxInfoSize - 1).U -& state_status.info_size
-  val data_exceed = Wire(Bool())
-  val info_exceed = Wire(Bool())
   val append_data = Wire(UInt(param.TruncDataBitLen.W))
   val append_info = Wire(UInt(param.StepInfoBitLen.W))
   val finish_step = Wire(UInt(config.stepWidth.W))
@@ -259,84 +250,64 @@ class BatchAssembler(
   BatchFinish.num := finish_step
 
   val step_exceed = delay_step_enable && (state_step_cnt === config.batchSize.U)
+  val data_exceed_v = VecInit(delay_step_status.map(_.data_bytes > data_bytes_avail && delay_step_enable))
+  val info_exceed_v = VecInit(delay_step_status.map(_.info_size > info_size_avail && delay_step_enable))
+  val data_exceed = data_exceed_v.asUInt.orR
+  val info_exceed = info_exceed_v.asUInt.orR
   val cont_exceed = data_exceed || info_exceed
   val state_flush = step_enable && step_status.last.data_bytes >= param.MaxDataByteLen.U // use Stage 1 bytes to flush ahead
 
-  if (config.batchSplit) {
-    val data_exceed_v = VecInit(delay_step_status.map(_.data_bytes > data_bytes_avail && delay_step_enable))
-    val info_exceed_v = VecInit(delay_step_status.map(_.info_size > info_size_avail && delay_step_enable))
-    data_exceed := data_exceed_v.asUInt.orR
-    info_exceed := info_exceed_v.asUInt.orR
-    val exceed_v = VecInit(data_exceed_v.zip(info_exceed_v).map { case (de, ie) => de | ie })
+  val exceed_v = VecInit(data_exceed_v.zip(info_exceed_v).map { case (de, ie) => de | ie })
 
-    // Extract last non-exceed stats
-    // When no stats exceeds, return step_stats to append whole step for state flushing
-    val concat_mask = VecInit.tabulate(param.StepGroupSize - 1) { idx => exceed_v(idx) ^ exceed_v(idx + 1) }
-    val concat_stats = Mux(
-      !exceed_v.asUInt.orR,
-      delay_step_status.last,
-      VecInit(delay_step_status.dropRight(1).zip(concat_mask).map { case (stats, mask) =>
-        Mux(mask, stats.asUInt, 0.U)
-      }).reduceTree(_ | _).asTypeOf(new BatchStats(param)),
-    )
-    val remain_stats = Wire(new BatchStats(param))
-    remain_stats.data_bytes := delay_step_status.last.data_bytes -& concat_stats.data_bytes
-    remain_stats.info_size := delay_step_status.last.info_size -& concat_stats.info_size
-    assert(remain_stats.data_bytes <= param.MaxDataByteLen.U)
-    assert(remain_stats.info_size + 1.U <= param.MaxInfoSize.U)
+  // Extract last non-exceed stats
+  // When no stats exceeds, return step_stats to append whole step for state flushing
+  val concat_mask = VecInit.tabulate(param.StepGroupSize - 1) { idx => exceed_v(idx) ^ exceed_v(idx + 1) }
+  val concat_stats = Mux(
+    !exceed_v.asUInt.orR,
+    delay_step_status.last,
+    VecInit(delay_step_status.dropRight(1).zip(concat_mask).map { case (stats, mask) =>
+      Mux(mask, stats.asUInt, 0.U)
+    }).reduceTree(_ | _).asTypeOf(new BatchStats(param)),
+  )
+  val remain_stats = Wire(new BatchStats(param))
+  remain_stats.data_bytes := delay_step_status.last.data_bytes -& concat_stats.data_bytes
+  remain_stats.info_size := delay_step_status.last.info_size -& concat_stats.info_size
+  assert(remain_stats.data_bytes <= param.MaxDataByteLen.U)
+  assert(remain_stats.info_size + 1.U <= param.MaxInfoSize.U)
 
-    // Note we need only lowest bits to update state, truncate high bits to reduce gates
-    val concat_data = (~(~0.U(param.TruncDataBitLen.W) <<
-      (concat_stats.data_bytes << 3).asUInt)).asUInt & delay_step_data
-    val concat_info = (~(~0.U(param.StepInfoBitLen.W) <<
-      (concat_stats.info_size * param.infoWidth.U))).asUInt & delay_step_info
-    val remain_data = (delay_step_data >> (concat_stats.data_bytes << 3).asUInt).asUInt
-    val remain_info = (delay_step_info >> (concat_stats.info_size * param.infoWidth.U)).asUInt
+  // Note we need only lowest bits to update state, truncate high bits to reduce gates
+  val concat_data = (~(~0.U(param.TruncDataBitLen.W) <<
+    (concat_stats.data_bytes << 3).asUInt)).asUInt & delay_step_data
+  val concat_info = (~(~0.U(param.StepInfoBitLen.W) <<
+    (concat_stats.info_size * param.infoWidth.U))).asUInt & delay_step_info
+  val remain_data = (delay_step_data >> (concat_stats.data_bytes << 3).asUInt).asUInt
+  val remain_info = (delay_step_info >> (concat_stats.info_size * param.infoWidth.U)).asUInt
 
-    // Delay step can be partly appended to output for making full use of transmission param
-    // Avoid appending when step equals batchSize(delay_step_exceed), last appended data will overwrite first step data
-    val has_append = delay_step_enable && (state_flush || cont_exceed) && !exceed_v.asUInt.andR && !step_exceed
-    // When the whole step is appended to output, state_step should be 0, and output step + 1
-    val append_whole = has_append && !cont_exceed
-    finish_step := state_step_cnt + Mux(append_whole, 1.U, 0.U)
+  // Delay step can be partly appended to output for making full use of transmission param
+  // Avoid appending when step equals batchSize(delay_step_exceed), last appended data will overwrite first step data
+  val has_append = delay_step_enable && (state_flush || cont_exceed) && !exceed_v.asUInt.andR && !step_exceed
+  // When the whole step is appended to output, state_step should be 0, and output step + 1
+  val append_whole = has_append && !cont_exceed
+  finish_step := state_step_cnt + Mux(append_whole, 1.U, 0.U)
 
-    append_data := Mux(has_append, concat_data(param.TruncDataBitLen - 1, 0), 0.U)
-    val append_finish_map = Seq.tabulate(param.StepGroupSize + 2) { g =>
-      (g.U, (BatchFinish.asUInt << (g * param.infoWidth)).asUInt)
-    }
-    append_info := Mux(
-      has_append,
-      concat_info | LookupTree(concat_stats.info_size, append_finish_map),
-      BatchFinish.asUInt,
-    )
-
-    next_state_step_cnt := Mux(has_append && append_whole, 0.U, 1.U)
-    next_state_data := Mux(has_append, remain_data, delay_step_data)
-    next_state_info := Mux(has_append, remain_info, delay_step_info)
-    next_state_stats.data_bytes := Mux(has_append, remain_stats.data_bytes, delay_step_status.last.data_bytes)
-    next_state_stats.info_size := Mux(has_append, remain_stats.info_size, delay_step_status.last.info_size)
-  } else {
-    data_exceed := delay_step_enable && delay_step_status.last.data_bytes > data_bytes_avail
-    info_exceed := delay_step_enable && delay_step_status.last.info_size > info_size_avail
-    assert(delay_step_status.last.data_bytes <= param.MaxDataByteLen.U)
-    assert(delay_step_status.last.info_size <= param.MaxInfoSize.U)
-
-    finish_step := state_step_cnt
-    append_data := 0.U
-    append_info := BatchFinish.asUInt
-
-    next_state_step_cnt := 1.U
-    next_state_data := delay_step_data
-    next_state_info := delay_step_info
-    next_state_stats.data_bytes := delay_step_status.last.data_bytes
-    next_state_stats.info_size := delay_step_status.last.info_size
+  append_data := Mux(has_append, concat_data(param.TruncDataBitLen - 1, 0), 0.U)
+  val append_finish_map = Seq.tabulate(param.StepGroupSize + 2) { g =>
+    (g.U, (BatchFinish.asUInt << (g * param.infoWidth)).asUInt)
   }
+  append_info := Mux(
+    has_append,
+    concat_info | LookupTree(concat_stats.info_size, append_finish_map),
+    BatchFinish.asUInt,
+  )
+
+  next_state_step_cnt := Mux(has_append && append_whole, 0.U, 1.U)
+  next_state_data := Mux(has_append, remain_data, delay_step_data)
+  next_state_info := Mux(has_append, remain_info, delay_step_info)
+  next_state_stats.data_bytes := Mux(has_append, remain_stats.data_bytes, delay_step_status.last.data_bytes)
+  next_state_stats.info_size := Mux(has_append, remain_stats.info_size, delay_step_status.last.info_size)
 
   // Stage 2:
   // update state
-  val trace_exceed = Option.when(config.hasReplay) {
-    delay_step_enable && (state_trace_size.get +& delay_step_trace_info.get.trace_size >= config.replaySize.U)
-  }
   val timeout_count = RegInit(0.U(32.W))
   val timeout = timeout_count === 200000.U
   if (config.hasBuiltInPerf) {
@@ -345,12 +316,9 @@ class BatchAssembler(
     DifftestPerf("BatchExceed_step", step_exceed.asUInt)
     DifftestPerf("BatchExceed_flush", state_flush.asUInt)
     DifftestPerf("BatchExceed_timeout", timeout.asUInt)
-    if (config.hasReplay) DifftestPerf("BatchExceed_trace", trace_exceed.get.asUInt)
   }
-  val in_replay = Option.when(config.hasReplay)(step_trace_info.get.in_replay)
 
-  val should_tick = timeout || state_flush || cont_exceed || step_exceed ||
-    trace_exceed.getOrElse(false.B) || in_replay.getOrElse(false.B)
+  val should_tick = timeout || state_flush || cont_exceed || step_exceed
   when(!should_tick) {
     timeout_count := timeout_count + 1.U
   }.otherwise {
@@ -371,7 +339,6 @@ class BatchAssembler(
         state_data := next_state_data
         state_info := next_state_info
         state_status := next_state_stats
-        if (config.hasReplay) state_trace_size.get := delay_step_trace_info.get.trace_size
       }.otherwise {
         state_step_cnt := state_step_cnt + 1.U
         state_data := state_data |
@@ -380,7 +347,6 @@ class BatchAssembler(
           (delay_step_info << (state_status.info_size * param.infoWidth.U)).asUInt
         state_status.data_bytes := state_status.data_bytes + delay_step_status.last.data_bytes
         state_status.info_size := state_status.info_size + delay_step_status.last.info_size
-        if (config.hasReplay) state_trace_size.get := state_trace_size.get + delay_step_trace_info.get.trace_size
       }
     }.otherwise { // state_flush without new-coming step
       state_step_cnt := 0.U
@@ -388,7 +354,6 @@ class BatchAssembler(
       state_info := 0.U
       state_status.data_bytes := 0.U
       state_status.info_size := 0.U
-      if (config.hasReplay) state_trace_size.get := 0.U
     }
   }
 }

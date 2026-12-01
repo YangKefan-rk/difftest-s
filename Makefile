@@ -30,25 +30,10 @@ RTL_DIR = $(BUILD_DIR)/rtl
 RTL_SUFFIX ?= sv
 SIM_TOP_V = $(RTL_DIR)/$(SIM_TOP).$(RTL_SUFFIX)
 
-# generate difftest files for non-chisel design.
-.DEFAULT_GOAL := difftest_verilog
-ifeq ($(MFC), 1)
-CHISEL_VERSION = chisel
-MILL_ARGS += --target systemverilog --split-verilog
-else
-CHISEL_VERSION = chisel3
-endif
-ifneq ($(PROFILE), )
-MILL_ARGS += --profile $(abspath $(PROFILE))
-endif
-ifneq ($(NUM_CORES), )
-MILL_ARGS += --num-cores $(NUM_CORES)
-endif
-ifneq ($(CONFIG), )
-MILL_ARGS += --difftest-config $(CONFIG)
-endif
-difftest_verilog:
-	mill -i difftest[$(CHISEL_VERSION)].test.runMain difftest.DifftestMain --target-dir $(RTL_DIR) $(MILL_ARGS)
+.DEFAULT_GOAL := help
+help:
+	@echo "Nanhu-only Difftest: generate RTL and DPI headers through the LinkNan Chisel build."
+	@echo "Run xmake emu or xmake simv from the LinkNan checkout."
 
 TIMELOG = $(BUILD_DIR)/time.log
 TIME_CMD = time -avp -o $(TIMELOG)
@@ -79,60 +64,16 @@ SIM_VSRC = $(shell find $(VSRC_DIR) -name "*.v" -or -name "*.sv")
 
 # DiffTest support
 DIFFTEST_CSRC_DIR = $(abspath ./src/test/csrc/difftest)
-# FPGA-Difftest support
-ifeq ($(FPGA),1)
-$(info FPGA is enabled. ChiselDB and ConstantIn are implicitly disabled.)
-WITH_CHISELDB = 0
-WITH_CONSTANTIN = 0
-endif
 
 DIFFTEST_S_DUT ?= nanhu
-DIFFTEST_S_SUPPORTED_DUTS := nanhu rocket boom blackparrot
-ifeq ($(filter $(DIFFTEST_S_DUT),$(DIFFTEST_S_SUPPORTED_DUTS)),)
-$(error Unsupported DIFFTEST_S_DUT '$(DIFFTEST_S_DUT)'; choose one of $(DIFFTEST_S_SUPPORTED_DUTS))
-endif
-
-DIFFTEST_ADAPTER_DIR = $(DIFFTEST_CSRC_DIR)/adapters/$(DIFFTEST_S_DUT)
-DIFFTEST_SPIKE_SOURCES = $(addprefix $(DIFFTEST_CSRC_DIR)/rvwmo/,spike_reference_stepper.cpp spike_reference_pool.cpp host_session.cpp)
-# The passive UC build explicitly adds its bridge and raw transport together.
-# Standalone regression programs must never become simulator translation units.
-DIFFTEST_UC_BRIDGE_SOURCE = $(DIFFTEST_CSRC_DIR)/rvwmo/uc_bridge.cpp
-DIFFTEST_COMMON_CXXFILES = $(filter-out $(DIFFTEST_SPIKE_SOURCES) $(DIFFTEST_UC_BRIDGE_SOURCE),$(shell find $(DIFFTEST_CSRC_DIR) \( -path "$(DIFFTEST_CSRC_DIR)/adapters" -o -path "$(DIFFTEST_CSRC_DIR)/tests" \) -prune -o -name "*.cpp" -print))
-DIFFTEST_ADAPTER_CXXFILES =
 ifneq ($(DIFFTEST_S_DUT),nanhu)
-DIFFTEST_ADAPTER_CXXFILES = $(shell find $(DIFFTEST_ADAPTER_DIR) -name "*.cpp" 2>/dev/null)
-ifeq ($(strip $(DIFFTEST_ADAPTER_CXXFILES)),)
-$(error DIFFTEST_S_DUT=$(DIFFTEST_S_DUT) selected, but $(DIFFTEST_ADAPTER_DIR) has no C++ adapter sources)
+$(error This checkout supports only DIFFTEST_S_DUT=nanhu)
 endif
-SIM_CXXFLAGS += -DDIFFTEST_S_DUT=\"$(DIFFTEST_S_DUT)\"
-endif
-
-DIFFTEST_SPIKE_CXXFILES =
-ifneq ($(NO_DIFF),1)
 ifneq ($(strip $(DIFFTEST_S_SPIKE_HOME)),)
-ifeq ($(DIFFTEST_S_DUT),rocket)
-DIFFTEST_S_SPIKE_CPU ?= ROCKET_CHIP
-else ifeq ($(DIFFTEST_S_DUT),boom)
-DIFFTEST_S_SPIKE_CPU ?= BOOM
-else ifeq ($(DIFFTEST_S_DUT),blackparrot)
-DIFFTEST_S_SPIKE_CPU ?= BLACKPARROT
-else ifeq ($(DIFFTEST_S_DUT),nanhu)
-DIFFTEST_S_SPIKE_CPU ?= NANHU
-else
-$(error Unsupported DIFFTEST_S_SPIKE_CPU for DIFFTEST_S_DUT=$(DIFFTEST_S_DUT))
-endif
-DIFFTEST_S_SPIKE_BUILD_DIR ?= $(DIFFTEST_S_SPIKE_HOME)/difftest/build
-DIFFTEST_S_SPIKE_LIBRARY ?= $(DIFFTEST_S_SPIKE_BUILD_DIR)/riscv64-spike-multicore-so
-ifeq ($(wildcard $(DIFFTEST_S_SPIKE_LIBRARY)),)
-$(error Spike reference library not found: $(DIFFTEST_S_SPIKE_LIBRARY); build Spike with CPU=$(DIFFTEST_S_SPIKE_CPU) MULTICORE_DIFF=1)
-endif
-SIM_CXXFLAGS += -I$(DIFFTEST_S_SPIKE_HOME)
-SIM_LDFLAGS += $(DIFFTEST_S_SPIKE_LIBRARY) -Wl,-rpath,$(DIFFTEST_S_SPIKE_BUILD_DIR)
-DIFFTEST_SPIKE_CXXFILES = $(DIFFTEST_SPIKE_SOURCES)
-endif
+$(error Nanhu uses a dynamically loaded REF; DIFFTEST_S_SPIKE_HOME is no longer supported)
 endif
 
-DIFFTEST_CXXFILES = $(DIFFTEST_COMMON_CXXFILES) $(DIFFTEST_SPIKE_CXXFILES) $(DIFFTEST_ADAPTER_CXXFILES)
+DIFFTEST_CXXFILES = $(wildcard $(DIFFTEST_CSRC_DIR)/*.cpp $(DIFFTEST_CSRC_DIR)/rvwmo/*.cpp)
 ifeq ($(NO_DIFF), 1)
 SIM_CXXFLAGS += -DCONFIG_NO_DIFFTEST
 else
@@ -245,39 +186,6 @@ SIM_CXXFLAGS += -I$(abspath $(PLUGIN_CSRC_DIR)/runahead)
 SIM_CXXFILES += $(shell find $(PLUGIN_CSRC_DIR)/runahead -name "*.cpp")
 endif
 
-# Check if XFUZZ is set
-ifeq ($(XFUZZ), 1)
-XFUZZ_HOME_VAR = XFUZZ_HOME
-ifeq ($(origin $(XFUZZ_HOME_VAR)), undefined)
-$(error $(XFUZZ_HOME_VAR) is not set)
-endif
-FUZZER_LIB   = $(shell echo $$$(XFUZZ_HOME_VAR))/target/release/libfuzzer.a
-SIM_LDFLAGS += -lrt -lpthread
-endif
-
-# Link fuzzer libraries
-ifneq ($(FUZZER_LIB), )
-SIM_CXXFLAGS += -DFUZZER_LIB
-SIM_LDFLAGS  += $(abspath $(FUZZER_LIB))
-FUZZING       = 1
-endif
-
-# Fuzzer support
-ifeq ($(FUZZING),1)
-SIM_CXXFLAGS += -DFUZZING
-endif
-
-# FIRRTL Coverage support
-ifneq ($(FIRRTL_COVER),)
-SIM_CXXFLAGS += -DFIRRTL_COVER
-endif
-
-# LLVM Sanitizer Coverage support
-ifneq ($(LLVM_COVER),)
-SIM_CXXFLAGS += -DLLVM_COVER
-SIM_LDFLAGS  += -fsanitize-coverage=trace-pc-guard -fsanitize-coverage=pc-table
-endif
-
 ifeq ($(IOTRACE_ZSTD),1)
 SIM_CXXFLAGS += -DCONFIG_IOTRACE_ZSTD
 endif
@@ -292,9 +200,8 @@ include gsim.mk
 include vcs.mk
 include palladium.mk
 include libso.mk
-include fpga.mk
 
-clean: vcs-clean pldm-clean fpga-clean
+clean: vcs-clean pldm-clean
 	rm -rf $(BUILD_DIR)
 
 format: scala-format clang-format
@@ -312,4 +219,4 @@ else
 	@echo "Please run \"pip install --user clang-format==$(CLANG_FORMAT_VER)\", then set PATH manually"
 endif
 
-.PHONY: sim-verilog emu difftest_verilog clean format scala-format clang-format
+.PHONY: help sim-verilog emu clean format scala-format clang-format

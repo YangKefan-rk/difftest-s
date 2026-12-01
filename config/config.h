@@ -19,6 +19,10 @@
 
 #include "diffstate.h"
 
+#if defined(CONFIG_DIFFTEST_SQUASH) || defined(CONFIG_DIFFTEST_REPLAY) || defined(CONFIG_PLATFORM_FPGA)
+#error "Squash, RTL Replay, and FPGA Difftest are no longer supported. Regenerate the simulation RTL and headers."
+#endif
+
 #ifndef NUM_CORES
 #define NUM_CORES 1
 #endif
@@ -121,11 +125,6 @@ extern unsigned long EMU_FLASH_SIZE;
 // whether to check l2tlb response
 // #define DEBUG_L2TLB
 
-// whether to enable REF/GlobalMem record origin data of memory and restore
-#ifdef CONFIG_DIFFTEST_REPLAY
-#define ENABLE_STORE_LOG
-#endif // CONFIG_DIFFTEST_REPLAY
-
 // -----------------------------------------------------------------------
 // Simulator run ahead config
 // -----------------------------------------------------------------------
@@ -191,10 +190,6 @@ extern unsigned long EMU_FLASH_SIZE;
 #ifdef ENABLE_RUNAHEAD
 #define TRACE_INFLIGHT_MEM_INST
 #define QUERY_MEM_ACCESS
-#endif
-
-#if NUM_CORES > 1 && defined(CONFIG_DIFFTEST_REPLAY)
-#error "Multicore RVWMO state cannot be restored by DiffTest trace replay"
 #endif
 
 #endif
