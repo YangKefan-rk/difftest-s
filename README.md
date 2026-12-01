@@ -1,11 +1,10 @@
 # DiffTest
 
-DiffTest (差分测试): co-simulation support for Nanhu in LinkNan.
+DiffTest (差分测试): a modern co-simulation framework for RISC-V processors.
 
-This checkout retains the Nanhu Chisel/DPI integration and shared memory-order
-checker. Rocket, BOOM, BlackParrot and the separate typed-event/native-host
-adapters are not included. Nanhu's optional source-prefix and uncached-RAM
-observation paths remain supported.
+Difftest-S's Nanhu integration is retained. Only the fork-added Rocket, BOOM,
+BlackParrot adapters and the separate native-event host stack are removed;
+the inherited DiffTest interfaces, generators, transports and platforms remain.
 
 ## Usage
 
@@ -31,30 +30,132 @@ This list is not complete as we are still working on improving the documentation
 For more details on compile-time arguments, see the Makefiles.
 For more details and a full list of supported run-time command-line arguments, run `emu --help`.
 
-Nanhu multicore VCS and Verilator use direct DPI. The FPGA Difftest host,
-Squash, its RTL Replay mode, and the Xfuzz harness are no longer supported.
-Regenerate the RTL and C++ headers before reusing a build generated with
-`--difftest-config S`, `R`, or `F`. The separate simulator I/O trace and
-Verilator coverage options are still available.
+## Example: Generate Verilog for DiffTest Interfaces
 
-## Nanhu Integration
+DiffTest interfaces are provided in [Chisel bundles](src/main/scala/Bundles.scala) and expected to be integrated
+into Chisel designs with auto-generated C++ interfaces.
 
-Generate RTL, DPI functions and C++ event headers through the matching LinkNan
-Chisel build. `DifftestModule.lntop_finish` collects the actual Nanhu interfaces;
-the standalone non-Chisel generator and profile-to-interface import are no
-longer included. Profile JSON export remains available.
+**We strongly recommend using Chisel as the design description language when using DiffTest.**
+It will greatly benefit the verification setup since we are providing some advanced features
+only in Chisel, such as datapath optimizations for higher simulation speed on emulation platforms.
 
-Build from the LinkNan checkout with its pinned Nanhu, Difftest and Spike
-dependencies. For the optional four-hart scalar uncached RAM checker:
+If you are using DiffTest in a non-Chisel environment, we still provide examples of the generated Verilog modules.
+You may configure the test interfaces in [DifftestTop.scala](src/test/scala/DifftestTop.scala) based on your design details.
+The generated Verilog and C++ files will match (in type and count) what you have described about your use case.
+After running the following command, files will be generated at `build`.
+
+```bash
+make
+```
+
+`make difftest_verilog` generates interface RTL and C++ packet headers; it does
+not build a processor simulator. A generic build needs no LinkNan UC headers or
+transport. For the optional LinkNan four-hart scalar uncached RAM checker, use
+the matching LinkNan `SFUZZ` checkout and its pinned submodules. The supported
+simulator build runs from that checkout, with its normal VCS and Spike setup:
 
 ```bash
 xmake simv --noc=full --core=full --l3=small --socket=sync --ref=Spike --sfuzz_uc_r6
 ```
 
-LinkNan packages the producers, C++ transport and wire ABI under
-`src/test/resources/sfuzz/uc-r6`. Its README documents the runtime enable
-switches, declared pages and scope. The native UC path does not cover arbitrary
-MMIO; enabling only the C++ macro or only the simulator plusarg is insufficient.
+LinkNan packages the producers, C++ transport, and wire ABI under
+`src/test/resources/sfuzz/uc-r6`; no prior experiment directory is required.
+Its `README.md` documents the runtime page, enable switches and scope. Turning
+on only the C++ macro or only the simulator plusarg is not sufficient, and this
+profile does not cover arbitrary MMIO or certify a new simulator build.
+
+We support the DiffTest Profile as a configuration file for DiffTest to record and reconstruct DiffTest interfaces
+through a `json` file.
+
+## Example Chisel Usage: Connecting Your Own Design with DiffTest
+
+We are supporting Chisel 3.6.1 (the last version supporting Scala FIRRTL Compiler)
+as well as 6.7.0 (the latest stable version supporting MLIR FIRRTL Compiler).
+
+Here are the detail instructions on integrating DiffTest to your own project.
+
+1. Add this submodule to your design.
+
+In your Git project:
+```bash
+git submodule add https://github.com/OpenXiangShan/difftest.git
+```
+
+In Mill `build.sc`:
+```scala
+import $file.difftest.build
+
+// We recommend using a fixed Chisel version.
+object difftest extends millbuild.difftest.build.CommonDiffTest {
+  def crossValue: String = "3.6.1"
+
+  override def millSourcePath = os.pwd / "difftest"
+}
+
+// This is for advanced users only.
+// All supported Chisel versions are listed in `build.sc`.
+// To pass a cross value to difftest:
+object difftest extends Cross[millbuild.difftest.build.CommonDiffTest](chiselVersions) {
+  override def millSourcePath = os.pwd / "difftest"
+}
+```
+
+In `Makefile`:
+```Makefile
+emu: sim-verilog
+	@$(MAKE) -C difftest emu WITH_CHISELDB=0 WITH_CONSTANTIN=0
+```
+
+2. Add difftest modules (in Chisel or Verilog) to your design.
+All modules have been listed in the [APIs](#apis) chapter. Some of them are optional.
+
+```scala
+import difftest._
+
+val difftest = DifftestModule(new DiffInstrCommit, delay = 1, dontCare = true)
+difftest.valid  := io.in.valid
+difftest.pc     := SignExt(io.in.bits.decode.cf.pc, AddrBits)
+difftest.instr  := io.in.bits.decode.cf.instr
+difftest.skip   := io.in.bits.isMMIO
+difftest.isRVC  := io.in.bits.decode.cf.instr(1, 0)=/="b11".U
+difftest.rfwen  := io.wb.rfWen && io.wb.rfDest =/= 0.U
+difftest.wdest  := io.wb.rfDest
+difftest.wpdest := io.wb.rfDest
+```
+
+3. Call `val difftesst = DifftestModule.finish(cpu: String)` at the top module whose module name should be `SimTop`. The variable name `difftest` must be used to ensure DiffTest could capture the input signals.
+
+An optional UART input/output can be connected to DiffTest. DiffTest will automatically DontCare it internally.
+
+```scala
+val difftest = DifftestModule.finish("Demo")
+
+// Optional UART connections. Remove this line if UART is not needed.
+difftest.uart <> mmio.io.uart
+```
+
+Alternatively, you can skip the optional UART connections by using an overloaded version
+of `DifftestModule.finish(cpu: String, createTopIO: Boolean)` with the 2nd parameter
+`createTopIO` set to `false`. This overloaded version can be used in non-module context
+(e.g. in App class) as following.
+
+```scala
+object Main extends App {
+  // ...
+  DifftestModule.finish("Demo", false)
+}
+```
+
+4. Generate verilog files for simulation.
+
+5. `make emu` and start simulating & debugging!
+
+We provide example designs, including:
+- [XiangShan](https://github.com/OpenXiangShan/XiangShan)
+- [NutShell](https://github.com/OSCPU/NutShell/tree/dev-difftest)
+- [Rocket](https://github.com/OpenXiangShan/rocket-chip/tree/dev-difftest)
+
+If you encountered any issues when integrating DiffTest to your own design, feel free to let us know with necessary information on how you have modified your design. We will try our best to assist you.
 
 ## APIs (DiffTest Interfaces)
 
@@ -77,6 +178,8 @@ coherence via RefillTest.
 | `DiffIntWriteback` | General-purpose writeback operations | No |
 | `DiffFpWriteback` | Floating-point writeback operations | No |
 | `DiffVecWriteback` | Vector writeback operations | No |
+| `DiffArchIntDelayedUpdate` | Delayed general-purpose writeback | No |
+| `DiffArchFpDelayedUpdate` | Delayed floating-point writeback | No |
 | `DiffStoreEvent` | Store operations | No |
 | `DiffSbufferEvent` | Store buffer operations | No |
 | `DiffLoadEvent` | Load operations | No |
@@ -86,10 +189,14 @@ coherence via RefillTest.
 | `DiffRefillEvent` | Cache refill operations | No |
 | `DiffLrScEvent` | Executed LR/SC instructions | No |
 | `DiffNonRegInterruptPengingEvent` | Non-register interrupts pending | No |
+| `DiffMhpmeventOverflowEvent` | Mhpmevent-register overflow | No |
+| `DiffCriticalErrorEvent` | Raise critical-error | No |
+| `DiffSyncAIAEvent` | Synchronization of AIA | No |
+| `DiffSyncCustomMflushpwrEvent` | custom CSR mflushpwr | No |
 | `DiffUncacheMMStoreEvent` | Uncache buffer main memory store operations | No |
 
 The DiffTest framework comes with a simulation framework with some top-level IOs.
-LinkNan connects them through `DifftestModule.lntop_createTopIOs`.
+They will be automatically created when calling `DifftestModule.finish(cpu: String)`.
 
 * `LogCtrlIO`
 * `PerfCtrlIO`

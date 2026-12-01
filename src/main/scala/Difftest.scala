@@ -19,10 +19,11 @@ package difftest
 import chisel3._
 import chisel3.reflect.DataMirror
 import chisel3.util._
-import difftest.common.FileControl
-import difftest.gateway.Gateway
+import difftest.common.{DifftestWiring, FileControl}
+import difftest.gateway.{Gateway, GatewayConfig}
 import difftest.util.Profile
 
+import scala.annotation.tailrec
 import scala.collection.mutable.ListBuffer
 
 object GlobalData {
@@ -44,6 +45,19 @@ trait DifftestSourceEvent { this: DifftestBundle =>
   def producerKind: Int
 }
 
+trait DifftestWithStamp {
+  val stamp = UInt(16.W)
+}
+
+trait DiffTestIsInherited { this: DifftestBundle =>
+  def inheritFrom[T <: DifftestBundle](parent: T): Unit = {
+    parent.elements.foreach { case (name, data) =>
+      require(this.elements.contains(name))
+      this.elements(name) := data
+    }
+  }
+}
+
 sealed trait DifftestBundle extends Bundle with DifftestWithCoreid { this: DifftestBaseBundle =>
   def bits: DifftestBaseBundle = this
 
@@ -54,7 +68,10 @@ sealed trait DifftestBundle extends Bundle with DifftestWithCoreid { this: Difft
 
   val desiredCppName: String
   def desiredModuleName: String = {
-    val className = this.getClass.getName.replace("$", ".").replace("Diff", "Difftest")
+    val className = {
+      val name = this.getClass.getName.replace("$", ".").replace("Diff", "Difftest")
+      if (squashQueue) name.replace("Queue", "") else name
+    }
     className.split("\\.").filterNot(_.forall(java.lang.Character.isDigit)).last
   }
 
@@ -142,6 +159,19 @@ sealed trait DifftestBundle extends Bundle with DifftestWithCoreid { this: Difft
   // Only when one of the dependencies is valid, this bundle is updated.
   val updateDependency: Seq[String] = Seq()
 
+  // returns Bool indicating whether `this` bundle can be squashed with `base`
+  def supportsSquash(base: DifftestBundle): Bool = supportsSquashBase
+  def supportsSquashBase: Bool = if (hasValid) !getValid else true.B
+  // returns a seq of Group name of this bundle, Default: REF
+  // Only bundles with same GroupName will affect others' squash state.
+  // Some bundle will have several GroupName, such as LoadEvent
+  // Optional GroupName: REF / GOLDENMEM
+  val squashGroup: Seq[String] = Seq("REF")
+  // returns a squashed, right-value Bundle. Default: overriding `base` with `this`
+  def squash(base: DifftestBundle): DifftestBundle = this
+  def squashQueue: Boolean = false
+
+  // When enable squash, we append valid signal for DifftestBundle
   def genValidBundle(valid: Bool): Valid[DifftestBundle] = {
     val gen = Wire(Valid(chiselTypeOf(this)))
     gen.valid := valid
@@ -225,15 +255,37 @@ class DiffInstrCommit(nPhyRegs: Int = 32)
   with DifftestSourceEvent {
   override def producerKind: Int = 1
   override val desiredCppName: String = "commit"
+
+  private val maxNumFused = 255
+  override def supportsSquash(base: DifftestBundle): Bool = {
+    val that = base.asInstanceOf[DiffInstrCommit]
+    val nextNFused = (nFused +& that.nFused) + 1.U
+    !valid || (!skip && (!that.valid || nextNFused <= maxNumFused.U) && !special.asUInt.orR)
+  }
+  override def supportsSquashBase: Bool = {
+    !valid || (!skip && !special.asUInt.orR)
+  }
+  override def squash(base: DifftestBundle): DifftestBundle = {
+    val that = base.asInstanceOf[DiffInstrCommit]
+    val squashed = WireInit(Mux(valid, this, that))
+    squashed.valid := valid || that.valid
+    when(valid && that.valid) {
+      squashed.nFused := nFused + that.nFused + 1.U
+    }
+    squashed
+  }
+
   override def classArgs: Map[String, Any] = Map("nPhyRegs" -> nPhyRegs)
 }
 
 class DiffCommitData extends CommitData with DifftestBundle with DifftestWithIndex {
   override val desiredCppName: String = "commit_data"
+  override def supportsSquashBase: Bool = true.B
 }
 
 class DiffTrapEvent extends TrapEvent with DifftestBundle {
   override val desiredCppName: String = "trap"
+  override def supportsSquashBase: Bool = !hasTrap && !hasWFI
 }
 
 class DiffCSRState extends CSRState with DifftestBundle {
@@ -267,6 +319,8 @@ class DiffTriggerCSRState extends TriggerCSRState with DifftestBundle {
 class DiffIntWriteback(numRegs: Int = 32) extends DataWriteback(numRegs) with DifftestBundle {
   override val desiredCppName: String = "wb_int"
   override protected val needFlatten: Boolean = true
+  // It is required for MMIO/Load(only for multi-core) data synchronization, and commit instr trace record
+  override def supportsSquashBase: Bool = true.B
   override def classArgs: Map[String, Any] = Map("numRegs" -> numRegs)
 }
 
@@ -277,6 +331,7 @@ class DiffFpWriteback(numRegs: Int = 32) extends DiffIntWriteback(numRegs) {
 class DiffVecWriteback(numRegs: Int = 32) extends VecDataWriteback(numRegs) with DifftestBundle {
   override val desiredCppName: String = "wb_vec"
   override protected val needFlatten: Boolean = true
+  override def supportsSquashBase: Bool = true.B
   override def classArgs: Map[String, Any] = Map("numRegs" -> numRegs)
 }
 
@@ -289,6 +344,21 @@ class DiffArchIntRegState extends ArchIntRegState with DifftestBundle {
   override val desiredOffset: Int = 0
   override val updateDependency: Seq[String] = Seq("commit", "event")
   override val supportsDelta: Boolean = true
+}
+
+abstract class DiffArchDelayedUpdate(numRegs: Int)
+  extends ArchDelayedUpdate(numRegs)
+  with DifftestBundle
+  with DifftestWithIndex {
+  override def classArgs: Map[String, Any] = Map("numRegs" -> numRegs)
+}
+
+class DiffArchIntDelayedUpdate extends DiffArchDelayedUpdate(32) {
+  override val desiredCppName: String = "regs_int_delayed"
+}
+
+class DiffArchFpDelayedUpdate extends DiffArchDelayedUpdate(32) {
+  override val desiredCppName: String = "regs_fp_delayed"
 }
 
 class DiffArchFpRegState extends ArchIntRegState with DifftestBundle {
@@ -326,10 +396,12 @@ class DiffSbufferEvent
   with DifftestSourceEvent {
   override def producerKind: Int = 7
   override val desiredCppName: String = "sbuffer"
+  override val squashGroup: Seq[String] = Seq("GOLDENMEM")
 }
 
 class DiffUncacheMMStoreEvent extends UncacheMMStoreEvent with DifftestBundle with DifftestWithIndex {
   override val desiredCppName: String = "uncache_mm_store"
+  override val squashGroup: Seq[String] = Seq("GOLDENMEM")
 }
 
 class DiffStoreEvent
@@ -339,6 +411,10 @@ class DiffStoreEvent
   with DifftestSourceEvent {
   override def producerKind: Int = 5
   override val desiredCppName: String = "store"
+}
+
+class DiffStoreEventQueue extends DiffStoreEvent with DifftestWithStamp with DiffTestIsInherited {
+  override val squashQueue: Boolean = true
 }
 
 class DiffMemoryTimeEvent extends MemoryTimeEvent with DifftestBundle {
@@ -368,6 +444,18 @@ class DiffStoreLocalEvent
 
 class DiffLoadEvent extends LoadEvent with DifftestBundle with DifftestWithIndex {
   override val desiredCppName: String = "load"
+  override val squashGroup: Seq[String] = Seq("REF", "GOLDENMEM")
+}
+
+class DiffLoadEventQueue extends DiffLoadEvent with DifftestWithStamp with DiffTestIsInherited {
+  val commitData = UInt(64.W)
+  val vecCommitData = Vec(16, UInt(64.W))
+  val regWen = Bool()
+  val wdest = UInt(8.W)
+  val fpwen = Bool()
+  val vecwen = Bool()
+  val v0wen = Bool()
+  override val squashQueue: Boolean = true
 }
 
 class DiffLoadSnapshotEvent
@@ -377,10 +465,12 @@ class DiffLoadSnapshotEvent
   with DifftestSourceEvent {
   override def producerKind: Int = 6
   override val desiredCppName: String = "load_snapshot"
+  override val squashGroup: Seq[String] = Seq()
 }
 
 class DiffAtomicEvent extends AtomicEvent with DifftestBundle {
   override val desiredCppName: String = "atomic"
+  override val squashGroup: Seq[String] = Seq("GOLDENMEM")
 }
 
 class DiffAtomicMemoryEvent
@@ -394,10 +484,16 @@ class DiffAtomicMemoryEvent
 
 class DiffCMOInvalEvent extends CMOInvalEvent with DifftestBundle {
   override val desiredCppName: String = "cmo_inval"
+  override val squashGroup: Seq[String] = Seq("GOLDENMEM")
+  // TODO: currently we assume it can be dropped
+  override def supportsSquashBase: Bool = true.B
 }
 
 class DiffL1TLBEvent extends L1TLBEvent with DifftestBundle with DifftestWithIndex {
   override val desiredCppName: String = "l1tlb"
+  override val squashGroup: Seq[String] = Seq("GOLDENMEM")
+  // TODO: currently we assume it can be dropped
+  override def supportsSquashBase: Bool = true.B
 }
 
 class DiffTlbEvent
@@ -407,26 +503,83 @@ class DiffTlbEvent
   with DifftestSourceEvent {
   override def producerKind: Int = 2
   override val desiredCppName: String = "tlb"
+  override val squashGroup: Seq[String] = Seq()
 }
 
 class DiffL2TLBEvent extends L2TLBEvent with DifftestBundle with DifftestWithIndex {
   override val desiredCppName: String = "l2tlb"
+  override val squashGroup: Seq[String] = Seq("GOLDENMEM")
+  // TODO: currently we assume it can be dropped
+  override def supportsSquashBase: Bool = true.B
 }
 
 class DiffRefillEvent extends RefillEvent with DifftestBundle with DifftestWithIndex {
   override val desiredCppName: String = "refill"
+  override val squashGroup: Seq[String] = Seq("GOLDENMEM")
+  // TODO: currently we assume it can be dropped
+  override def supportsSquashBase: Bool = true.B
 }
 
 class DiffLrScEvent extends ScEvent with DifftestBundle {
   override val desiredCppName: String = "lrsc"
 }
 
+class DiffRunaheadEvent extends RunaheadEvent with DifftestBundle with DifftestWithIndex {
+  override val desiredCppName: String = "runahead"
+}
+
+class DiffRunaheadCommitEvent extends RunaheadEvent with DifftestBundle with DifftestWithIndex {
+  override val desiredCppName: String = "runahead_commit"
+}
+
+class DiffRunaheadRedirectEvent extends RunaheadRedirectEvent with DifftestBundle {
+  override val desiredCppName: String = "runahead_redirect"
+}
+
 class DiffNonRegInterruptPendingEvent extends NonRegInterruptPendingEvent with DifftestBundle {
   override val desiredCppName: String = "non_reg_interrupt_pending"
 }
 
+class DiffMhpmeventOverflowEvent extends MhpmeventOverflowEvent with DifftestBundle {
+  override val desiredCppName: String = "mhpmevent_overflow"
+}
+
+class DiffCriticalErrorEvent extends CriticalErrorEvent with DifftestBundle {
+  override val desiredCppName: String = "critical_error"
+}
+
+class DiffSyncAIAEvent extends AIAEvent with DifftestBundle {
+  override val desiredCppName: String = "sync_aia"
+}
+
+class DiffSyncCustomMflushpwrEvent extends SyncCustomMflushpwrEvent with DifftestBundle {
+  override val desiredCppName: String = "sync_custom_mflushpwr"
+}
+
 class DiffVecFofSyncEvent extends VecFofExcpSyncEvent with DifftestBundle with DifftestWithIndex {
   override val desiredCppName: String = "vec_fof_sync"
+}
+
+class DiffTraceInfo(config: GatewayConfig) extends TraceInfo with DifftestBundle {
+  override val desiredCppName: String = "trace_info"
+
+  override val squashGroup: Seq[String] = Seq("REF", "GOLDENMEM")
+  override def supportsSquash(base: DifftestBundle): Bool = {
+    val that = base.asInstanceOf[DiffTraceInfo]
+    !valid || !that.valid || (trace_size +& that.trace_size <= config.replaySize.U)
+  }
+  override def supportsSquashBase: Bool = true.B
+
+  override def squash(base: DifftestBundle): DifftestBundle = {
+    val that = base.asInstanceOf[DiffTraceInfo]
+    val squashed = WireInit(Mux(valid, this, that))
+    squashed.valid := valid || that.valid
+    when(valid && that.valid) {
+      squashed.trace_head := that.trace_head
+      squashed.trace_size := trace_size + that.trace_size
+    }
+    squashed
+  }
 }
 
 trait DifftestModule[T <: DifftestBundle] {
@@ -438,6 +591,20 @@ object DifftestModule {
   private val interfaces = ListBuffer.empty[(DifftestBundle, Int)]
   private val cppExtModules = ListBuffer.empty[(String, String)]
   private val cppExtHeaders = ListBuffer.empty[String]
+
+  def parseArgs(args: Array[String]): Array[String] = {
+    @tailrec
+    def nextOption(args: Array[String], list: List[String]): Array[String] = {
+      list match {
+        case Nil => args
+        case "--difftest-config" :: config :: tail =>
+          Gateway.setConfig(config)
+          nextOption(args.patch(args.indexOf("--difftest-config"), Nil, 2), tail)
+        case _ :: tail => nextOption(args, tail)
+      }
+    }
+    nextOption(args, args.toList)
+  }
 
   def apply[T <: DifftestBundle](
     gen: T,
@@ -539,6 +706,31 @@ object DifftestModule {
 
   def get_current_interfaces(): Seq[(DifftestBundle, Int)] = interfaces.toSeq
 
+  def finish(cpu: String, createTopIO: Boolean, extraMarcos:Seq[String]): Option[DifftestTopIO] = {
+    val gateway = Gateway.collect()
+
+    generateCppHeader(
+      cpu,
+      gateway.instances,
+      gateway.cppMacros ++ extraMarcos,
+      gateway.structPacked.getOrElse(false),
+      gateway.structAligned.getOrElse(false),
+    )
+    if (gateway.cppExtModule.getOrElse(false)) {
+      generateCppExtModules()
+    }
+    generateVeriogHeader(gateway.vMacros)
+    Profile.generateJson(cpu, interfaces.toSeq)
+
+    Option.when(createTopIO) {
+      if (enabled) {
+        createTopIOs(gateway.exit, gateway.step)
+      } else {
+        WireInit(0.U.asTypeOf(new DifftestTopIO))
+      }
+    }
+  }
+
   def lntop_createTopIOs(exit: UInt, step: UInt): DifftestTopIO = {
     if (enabled) {
       createTopIOs(Some(exit), Some(step))
@@ -566,6 +758,14 @@ object DifftestModule {
     (gateway.exit, gateway.step)
   }
 
+  def finish(cpu: String): DifftestTopIO = {
+    finish(cpu, createTopIO = true, Seq()).get
+  }
+
+  def finish(cpu: String, extraMarcos:Seq[String]): DifftestTopIO = {
+    finish(cpu, createTopIO = true, extraMarcos).get
+  }
+
   def createTopIOs(exit: Option[UInt], step: Option[UInt]): DifftestTopIO = {
     val difftest = IO(new DifftestTopIO)
 
@@ -581,7 +781,56 @@ object DifftestModule {
 
     difftest.uart := DontCare
 
+    // require(DifftestWiring.isEmpty, s"pending wires left: ${DifftestWiring.getPending}")
+
     difftest
+  }
+
+  def generateSvhInterface(instances: Seq[DifftestBundle], numCores: Int): Unit = {
+    // generate interface by jsonProfile, single-core interface will be copied numCore times
+    val difftestSvh = ListBuffer.empty[String]
+    val core_if_len = instances.length / numCores
+    val gateway_args = instances.zipWithIndex.map { case (b, idx) =>
+      val typeString = s"logic [${b.getWidth - 1}: 0]"
+      val argName = s"gateway_$idx"
+      (typeString, argName)
+    }
+    val core_args = gateway_args.take(core_if_len)
+    def getInterface(args: Seq[(String, String)]): String = {
+      args.map { case (t, name) => s"$t $name;" }.mkString("\n")
+    }
+    def getModPort(args: Seq[(String, String)]): String = {
+      args.map(_._2).mkString(", ")
+    }
+    val if_assigns = Seq
+      .tabulate(numCores) { coreid =>
+        val offset = coreid * core_if_len
+        Seq.tabulate(core_if_len) { idx =>
+          s"assign gateway_out.gateway_${offset + idx} = core_in[$coreid].gateway_$idx;"
+        }
+      }
+      .flatten
+      .mkString("\n")
+    difftestSvh +=
+      s"""|interface core_if;
+          |${getInterface(core_args)}
+          |modport in (input ${getModPort(core_args)});
+          |modport out (output ${getModPort(core_args)});
+          |endinterface
+          |
+          |interface gateway_if;
+          |${getInterface(gateway_args)}
+          |modport in (input ${getModPort(gateway_args)});
+          |modport out (output ${getModPort(gateway_args)});
+          |endinterface
+          |
+          |module CoreToGateway (
+          |  gateway_if.out gateway_out,
+          |  core_if.in core_in[$numCores]
+          |);
+          |$if_assigns
+          |endmodule""".stripMargin
+    FileControl.write(difftestSvh, "gateway_interface.svh")
   }
 
   def generateCppHeader(
@@ -718,7 +967,7 @@ object DifftestModule {
   }
 }
 
-// Difftest emulator top, created by the LinkNan integration.
+// Difftest emulator top. Will be created by DifftestModule.finish
 class DifftestTopIO extends Bundle {
   val exit = Output(UInt(64.W))
   val step = Output(UInt(64.W))

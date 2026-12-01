@@ -116,7 +116,6 @@ enum {
 
 class RefProxyConfig {
 public:
-  // Keep the layout passed to the reference model's update_dynamic_config.
   bool ignore_illegal_mem_access = false;
   bool debug_difftest = false;
   bool enable_store_log = false;
@@ -142,6 +141,14 @@ public:
 #define REF_RUN_AHEAD(f)
 #endif
 
+#ifdef ENABLE_STORE_LOG
+#define REF_STORE_LOG(f)                                                      \
+  f(ref_store_log_reset, difftest_store_log_reset, void, )                    \
+  f(ref_store_log_restore, difftest_store_log_restore, void, )
+#else
+#define REF_STORE_LOG(f)
+#endif
+
 #ifdef DEBUG_MODE_DIFF
 #define REF_DEBUG_MODE(f)                                                     \
   f(debug_mem_sync, debug_mem_sync, void, uint64_t, void *, size_t)
@@ -152,6 +159,7 @@ public:
 #define REF_ALL(f)  \
   REF_BASE(f)       \
   REF_RUN_AHEAD(f)  \
+  REF_STORE_LOG(f)  \
   REF_DEBUG_MODE(f)
 
 #define REF_OPTIONAL(f)                                                                                     \
@@ -182,6 +190,7 @@ public:
   f(raise_nmi_intr, difftest_raise_nmi_intr, void, uint64_t)                                                \
   f(ref_virtual_interrupt_is_hvictl_inject, difftest_virtual_interrupt_is_hvictl_inject, void, bool)        \
   f(ref_interrupt_delegate, difftest_interrupt_delegate, void, void*)                                    \
+  f(disambiguation_state, difftest_disambiguation_state, int, )                                             \
   f(ref_non_reg_interrupt_pending, difftest_non_reg_interrupt_pending, void, void*)                         \
   f(raise_mhpmevent_overflow, difftest_raise_mhpmevent_overflow, void, uint64_t)                            \
   f(ref_raise_critical_error, difftest_raise_critical_error, bool)                                          \
@@ -410,8 +419,17 @@ public:
     return ref_exec_fetch_access_fault ? ref_exec_fetch_access_fault(pc, fault_vaddr) : -2;
   }
 
+  virtual inline bool in_disambiguation_state() {
+    return disambiguation_state ? disambiguation_state() : false;
+  }
+
   inline void set_debug(bool enabled = false) {
     config.debug_difftest = enabled;
+    sync_config();
+  }
+
+  inline void set_illegal_mem_access(bool ignored = false) {
+    config.ignore_illegal_mem_access = ignored;
     sync_config();
   }
 
@@ -433,6 +451,36 @@ public:
           "This version of 'REF' does not support the 'PC' value of store commit event. Please use a newer version of "
           "'REF'.\n");
     }
+  }
+
+#ifdef ENABLE_STORE_LOG
+  inline void set_store_log(bool enable = false) {
+    config.enable_store_log = enable;
+    sync_config();
+  }
+#endif // ENABLE_STORE_LOG
+
+  inline int get_reg_size() {
+    return sizeof(DifftestArchIntRegState) + sizeof(DifftestCSRState) + sizeof(uint64_t)
+#ifdef CONFIG_DIFFTEST_ARCHFPREGSTATE
+           + sizeof(DifftestArchFpRegState)
+#endif // CONFIG_DIFFTEST_ARCHFPREGSTATE
+#ifdef CONFIG_DIFFTEST_ARCHVECREGSTATE
+           + sizeof(DifftestArchVecRegState)
+#endif // CONFIG_DIFFTEST_ARCHVECREGSTATE
+#ifdef CONFIG_DIFFTEST_VECCSRSTATE
+           + sizeof(DifftestVecCSRState)
+#endif // CONFIG_DIFFTEST_VECCSRSTATE
+#ifdef CONFIG_DIFFTEST_FPCSRSTATE
+           + sizeof(DifftestFpCSRState)
+#endif // CONFIG_DIFFTEST_FPCSRSTATE
+#ifdef CONFIG_DIFFTEST_HCSRSTATE
+           + sizeof(DifftestHCSRState)
+#endif // CONFIG_DIFFTEST_HCSRSTATE
+#ifdef CONFIG_DIFFTEST_TRIGGERCSRSTATE
+           + sizeof(DifftestTriggerCSRState)
+#endif //CONFIG_DIFFTEST_TRIGGERCSRSTATE
+        ;
   }
 
   inline int get_status() {

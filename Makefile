@@ -30,10 +30,25 @@ RTL_DIR = $(BUILD_DIR)/rtl
 RTL_SUFFIX ?= sv
 SIM_TOP_V = $(RTL_DIR)/$(SIM_TOP).$(RTL_SUFFIX)
 
-.DEFAULT_GOAL := help
-help:
-	@echo "Nanhu-only Difftest: generate RTL and DPI headers through the LinkNan Chisel build."
-	@echo "Run xmake emu or xmake simv from the LinkNan checkout."
+# generate difftest files for non-chisel design.
+.DEFAULT_GOAL := difftest_verilog
+ifeq ($(MFC), 1)
+CHISEL_VERSION = chisel
+MILL_ARGS += --target systemverilog --split-verilog
+else
+CHISEL_VERSION = chisel3
+endif
+ifneq ($(PROFILE), )
+MILL_ARGS += --profile $(abspath $(PROFILE))
+endif
+ifneq ($(NUM_CORES), )
+MILL_ARGS += --num-cores $(NUM_CORES)
+endif
+ifneq ($(CONFIG), )
+MILL_ARGS += --difftest-config $(CONFIG)
+endif
+difftest_verilog:
+	mill -i difftest[$(CHISEL_VERSION)].test.runMain difftest.DifftestMain --target-dir $(RTL_DIR) $(MILL_ARGS)
 
 TIMELOG = $(BUILD_DIR)/time.log
 TIME_CMD = time -avp -o $(TIMELOG)
@@ -64,16 +79,14 @@ SIM_VSRC = $(shell find $(VSRC_DIR) -name "*.v" -or -name "*.sv")
 
 # DiffTest support
 DIFFTEST_CSRC_DIR = $(abspath ./src/test/csrc/difftest)
-
-DIFFTEST_S_DUT ?= nanhu
-ifneq ($(DIFFTEST_S_DUT),nanhu)
-$(error This checkout supports only DIFFTEST_S_DUT=nanhu)
-endif
-ifneq ($(strip $(DIFFTEST_S_SPIKE_HOME)),)
-$(error Nanhu uses a dynamically loaded REF; DIFFTEST_S_SPIKE_HOME is no longer supported)
+# FPGA-Difftest support
+ifeq ($(FPGA),1)
+$(info FPGA is enabled. ChiselDB and ConstantIn are implicitly disabled.)
+WITH_CHISELDB = 0
+WITH_CONSTANTIN = 0
 endif
 
-DIFFTEST_CXXFILES = $(wildcard $(DIFFTEST_CSRC_DIR)/*.cpp $(DIFFTEST_CSRC_DIR)/rvwmo/*.cpp)
+DIFFTEST_CXXFILES = $(shell find $(DIFFTEST_CSRC_DIR) -name "*.cpp")
 ifeq ($(NO_DIFF), 1)
 SIM_CXXFLAGS += -DCONFIG_NO_DIFFTEST
 else
@@ -186,6 +199,39 @@ SIM_CXXFLAGS += -I$(abspath $(PLUGIN_CSRC_DIR)/runahead)
 SIM_CXXFILES += $(shell find $(PLUGIN_CSRC_DIR)/runahead -name "*.cpp")
 endif
 
+# Check if XFUZZ is set
+ifeq ($(XFUZZ), 1)
+XFUZZ_HOME_VAR = XFUZZ_HOME
+ifeq ($(origin $(XFUZZ_HOME_VAR)), undefined)
+$(error $(XFUZZ_HOME_VAR) is not set)
+endif
+FUZZER_LIB   = $(shell echo $$$(XFUZZ_HOME_VAR))/target/release/libfuzzer.a
+SIM_LDFLAGS += -lrt -lpthread
+endif
+
+# Link fuzzer libraries
+ifneq ($(FUZZER_LIB), )
+SIM_CXXFLAGS += -DFUZZER_LIB
+SIM_LDFLAGS  += $(abspath $(FUZZER_LIB))
+FUZZING       = 1
+endif
+
+# Fuzzer support
+ifeq ($(FUZZING),1)
+SIM_CXXFLAGS += -DFUZZING
+endif
+
+# FIRRTL Coverage support
+ifneq ($(FIRRTL_COVER),)
+SIM_CXXFLAGS += -DFIRRTL_COVER
+endif
+
+# LLVM Sanitizer Coverage support
+ifneq ($(LLVM_COVER),)
+SIM_CXXFLAGS += -DLLVM_COVER
+SIM_LDFLAGS  += -fsanitize-coverage=trace-pc-guard -fsanitize-coverage=pc-table
+endif
+
 ifeq ($(IOTRACE_ZSTD),1)
 SIM_CXXFLAGS += -DCONFIG_IOTRACE_ZSTD
 endif
@@ -200,8 +246,9 @@ include gsim.mk
 include vcs.mk
 include palladium.mk
 include libso.mk
+include fpga.mk
 
-clean: vcs-clean pldm-clean
+clean: vcs-clean pldm-clean fpga-clean
 	rm -rf $(BUILD_DIR)
 
 format: scala-format clang-format
@@ -219,4 +266,4 @@ else
 	@echo "Please run \"pip install --user clang-format==$(CLANG_FORMAT_VER)\", then set PATH manually"
 endif
 
-.PHONY: help sim-verilog emu clean format scala-format clang-format
+.PHONY: sim-verilog emu difftest_verilog clean format scala-format clang-format

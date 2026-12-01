@@ -11,6 +11,7 @@
 #include <memory>
 #include <set>
 #include <tuple>
+#include <variant>
 
 namespace rvwmo {
 
@@ -18,24 +19,31 @@ class UcBridge;
 struct UcBoundRequest;
 struct UcJoinedEffect;
 
-// Raw Uncache A/grant handshakes require the native memory-effect proof.
-enum class UcRamProfileKind { Disabled, LinkNanExtraMemNative };
+// Opt-in host prototype. Raw Uncache A/grant handshakes have no qualification.
+enum class UcRamProfileKind { Disabled, LinkNanExtraMemScalar, LinkNanExtraMemNative };
 enum class UcAccessKind { Load, Store };
 enum class UcObservationKind { UnqualifiedGrant, ReadSample, WriteEffect };
+
+struct UcRamSources {
+  static constexpr unsigned absent = 256;
+  std::set<unsigned> request;
+  std::set<unsigned> read_sample;
+  std::set<unsigned> write_effect;
+};
 
 struct UcRamProfile {
   UcRamProfileKind kind = UcRamProfileKind::Disabled;
   // Whole zero pages in the independent extraMem aperture. Existing backing
   // is rejected before any page is seeded; DUT return bytes never seed RAM.
   std::vector<uint64_t> zero_pages;
+  std::vector<UcRamSources> sources;
   std::shared_ptr<UcBridge> native_bridge;
 };
 
 CheckResult native_uc_profile_from_environment(UcRamProfile &profile);
 
 struct UcSourcePosition {
-  static constexpr unsigned absent = 256;
-  unsigned source_id = absent;
+  unsigned source_id = UcRamSources::absent;
   uint64_t sequence = 0;
   uint64_t cycle = 0;
 };
@@ -69,6 +77,13 @@ struct UcCompletion {
 class Runtime {
 public:
   explicit Runtime(unsigned harts, UcRamProfile uc_profile = {});
+  // Submit before capture; request must name the exact allocation generation.
+  // Completion uses only that saved identity, never the current ROB slot.
+  // The source bridge must finish a bounded request/effect join before delivery
+  // and preserve per-producer sequence and original effect time. Raw endpoint
+  // callbacks from independent producers are not this joined input contract.
+  CheckResult submit_uc_request(const UcRequest &request);
+  CheckResult submit_uc_completion(const UcCompletion &completion);
   bool independently_execute_skipped_uc(unsigned hart) const;
   void print_native_uc_diagnostics(const char *phase) const;
   CheckResult capture(const std::vector<DiffTestState *> &states);
@@ -348,7 +363,9 @@ private:
   bool native_uc_startup_logged_ = false;
   uint64_t native_bound_requests_ = 0;
   uint64_t native_queued_effects_ = 0;
+  std::deque<std::variant<UcRequest, UcCompletion>> uc_inputs_;
   std::map<std::pair<unsigned, uint64_t>, UcTransaction> uc_transactions_;
+  std::map<std::pair<unsigned, unsigned>, uint64_t> uc_source_sequences_;
   std::set<std::pair<unsigned, uint64_t>> uc_seen_transactions_;
   CheckResult initialize_uc_profile();
   CheckResult seed_uc_zero_pages();
@@ -363,6 +380,10 @@ private:
   CheckResult enqueue_uc_completion(const UcCompletion &completion,
                                     std::shared_ptr<const UcJoinedEffect> external_effect = {});
   std::optional<uint64_t> uc_effective_watermark(std::optional<uint64_t> legacy) const;
+  CheckResult validate_uc_source(unsigned hart, const UcSourcePosition &source, const std::set<unsigned> &allowed);
+  CheckResult capture_uc_inputs();
+  CheckResult bind_uc_request(const UcRequest &request);
+  CheckResult capture_uc_completion(const UcCompletion &completion);
   CheckResult publish_uc_store(const UcTransaction &transaction, const UcCompletion &completion,
                                ObservationTime time, std::shared_ptr<const UcJoinedEffect> external_effect = {});
   bool uc_word_is_declared(uint64_t address) const;

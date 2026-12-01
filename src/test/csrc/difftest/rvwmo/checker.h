@@ -47,6 +47,9 @@ public:
   CheckResult record_store(const MemoryStore &store, const MemoryOperation &operation,
                            StoreVerification verification = StoreVerification::Verified);
   CheckResult verify_store(const OperationId &operation, const MemoryStore &reference);
+  // Returns canonical expected bytes only after their source stores pass REF
+  // verification. This does not consume retirement or certify PPO/actual values.
+  CheckResult get_expected_load(const OperationId &operation, uint32_t attempt, std::vector<uint8_t> &bytes);
   // Provisional REF input may contain unaudited store bytes and assume unresolved
   // local stores preserve same-byte program order. It only advances REF execution;
   // source verification, canonical read-value and PPO checks remain mandatory.
@@ -70,6 +73,9 @@ public:
   CheckResult release_store(const OperationId &operation);
   CheckResult collect_garbage();
   std::vector<OperationId> take_released_stores();
+  size_t tracked_stores() const {
+    return stores_.size();
+  }
   // Retired ordinary stores may retain only their publication/PPO obligation;
   // unrelated loads and their snapshots can complete in the meantime.
   // Enqueues retirement without blocking event acquisition. Pending is not an

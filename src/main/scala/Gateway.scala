@@ -22,8 +22,10 @@ import difftest.common.DifftestWiring
 import difftest.util.Delayer
 import difftest.dpic.DPIC
 import difftest.preprocess.Preprocess
+import difftest.squash.Squash
 import difftest.batch.{Batch, BatchIO}
 import difftest.delta.Delta
+import difftest.replay.Replay
 import difftest.trace.Trace
 import difftest.util.VerificationExtractor
 import difftest.validate.Validate
@@ -33,6 +35,9 @@ import scala.collection.mutable.ListBuffer
 case class GatewayConfig(
   style: String = "dpic",
   hasGlobalEnable: Boolean = false,
+  isSquash: Boolean = false,
+  hasReplay: Boolean = false,
+  replaySize: Int = 1024,
   hasDutZone: Boolean = false,
   isDelta: Boolean = false,
   isBatch: Boolean = false,
@@ -44,6 +49,7 @@ case class GatewayConfig(
   traceLoad: Boolean = false,
   hierarchicalWiring: Boolean = false,
   exitOnAssertions: Boolean = false,
+  isFPGA: Boolean = false,
   isGSIM: Boolean = false,
 ) {
   def dutZoneSize: Int = if (hasDutZone) 2 else 1
@@ -51,13 +57,16 @@ case class GatewayConfig(
   def dutBufLen: Int = if (isBatch) batchSize else 1
   def maxStep: Int = if (isBatch) batchSize else 1
   def stepWidth: Int = log2Ceil(maxStep + 1)
-  def batchArgByteLen: (Int, Int) = if (isNonBlock) (3600, 400) else (7200, 800)
+  def replayWidth: Int = log2Ceil(replaySize + 1)
+  def batchArgByteLen: (Int, Int) = if (isFPGA) (1900, 100) else if (isNonBlock) (3600, 400) else (7200, 800)
   def batchBitWidth: Int = batchArgByteLen match { case (len1, len2) => (len1 + len2) * 8 }
+  def batchSplit: Boolean = !isFPGA // Disable split for FPGA to reduce gates
   def hasDeferredResult: Boolean = isNonBlock || hasInternalStep
+  def needTraceInfo: Boolean = hasReplay
   def needEndpoint: Boolean =
-    hasGlobalEnable || hasDutZone || isBatch || hierarchicalWiring || traceDump || traceLoad
-  def needPreprocess: Boolean = hasDutZone || isBatch
-  def useDPICtype: Boolean = !isGSIM
+    hasGlobalEnable || hasDutZone || isBatch || isSquash || hierarchicalWiring || traceDump || traceLoad
+  def needPreprocess: Boolean = hasDutZone || isBatch || isSquash || needTraceInfo
+  def useDPICtype: Boolean = !isFPGA && !isGSIM
   // Macros Generation for Cpp and Verilog
   def cppMacros: Seq[String] = {
     val macros = ListBuffer.empty[String]
@@ -70,7 +79,9 @@ case class GatewayConfig(
         s"CONFIG_DIFFTEST_BATCH_SIZE ${batchSize}",
         s"CONFIG_DIFFTEST_BATCH_BYTELEN ${batchArgByteLen._1 + batchArgByteLen._2}",
       )
+    if (isSquash) macros ++= Seq("CONFIG_DIFFTEST_SQUASH", s"CONFIG_DIFFTEST_SQUASH_STAMPSIZE 4096") // Stamp Width 12
     if (isDelta) macros += "CONFIG_DIFFTEST_DELTA"
+    if (hasReplay) macros ++= Seq("CONFIG_DIFFTEST_REPLAY", s"CONFIG_DIFFTEST_REPLAY_SIZE ${replaySize}")
     if (hasDeferredResult) macros += "CONFIG_DIFFTEST_DEFERRED_RESULT"
     if (hasInternalStep) macros += "CONFIG_DIFFTEST_INTERNAL_STEP"
     if (traceDump || traceLoad) macros += "CONFIG_DIFFTEST_IOTRACE"
@@ -87,6 +98,7 @@ case class GatewayConfig(
     macros.toSeq
   }
   def check(): Unit = {
+    if (hasReplay) require(isSquash)
     if (hasInternalStep) require(isBatch)
     if (isBatch) require(!hasDutZone)
     // Currently Delta depends on Batch to ensure update and sync order
@@ -130,6 +142,8 @@ object Gateway {
   def setConfig(cfg: String): Unit = {
     cfg.foreach {
       case 'E' => config = config.copy(hasGlobalEnable = true)
+      case 'S' => config = config.copy(isSquash = true)
+      case 'R' => config = config.copy(hasReplay = true)
       case 'Z' => config = config.copy(hasDutZone = true)
       case 'D' => config = config.copy(isDelta = true)
       case 'B' => config = config.copy(isBatch = true)
@@ -140,8 +154,8 @@ object Gateway {
       case 'L' => config = config.copy(traceLoad = true)
       case 'H' => config = config.copy(hierarchicalWiring = true)
       case 'X' => config = config.copy(exitOnAssertions = true)
+      case 'F' => config = config.copy(isFPGA = true)
       case 'G' => config = config.copy(isGSIM = true)
-      case flag @ ('S' | 'R' | 'F') => throw new IllegalArgumentException(s"Difftest transport option '$flag' is no longer supported")
       case x   => println(s"Unknown Gateway Config $x")
     }
     config.check()
@@ -168,6 +182,43 @@ object Gateway {
     }
     instanceWithDelay += ((gen, delay))
     bundle
+  }
+
+  def collect(): GatewayResult = {
+    val exit = Option.when(config.exitOnAssertions) {
+      val asserted = RegInit(false.B)
+      VerificationExtractor.sink(asserted)
+      // Holds 1 after any assertion is asserted.
+      RegEnable(1.U(64.W), 0.U(64.W), asserted)
+    }
+    val instances = instanceWithDelay.map(_._1).toSeq
+    val sink = if (config.needEndpoint) {
+      val gatewayIn = if (config.traceLoad) {
+        MixedVecInit(Trace.load(instances).toSeq.map(_.asUInt))
+      } else {
+        val packed = WireInit(0.U.asTypeOf(MixedVec(instances.map(gen => UInt(gen.getWidth.W)))))
+        for ((data, idx) <- packed.zipWithIndex) {
+          DifftestWiring.addSink(data, s"gateway_$idx", config.hierarchicalWiring)
+        }
+        packed
+      }
+      val endpoint = Module(new GatewayEndpoint(instanceWithDelay.toSeq, config))
+      endpoint.in := gatewayIn
+      GatewayResult(
+        instances = endpoint.instances,
+        structPacked = Some(config.isBatch),
+        structAligned = Some(config.isDelta),
+        step = Some(endpoint.step),
+      )
+    } else {
+      GatewayResult(instances = instances) + GatewaySink.collect(config)
+    }
+    sink + GatewayResult(
+      cppMacros = config.cppMacros,
+      vMacros = config.vMacros,
+      cppExtModule = Some(config.isGSIM),
+      exit = exit,
+    )
   }
 
   def lntop_collect(instanceSeq: Seq[(DifftestBundle, Int)]): GatewayResult = {
@@ -233,13 +284,26 @@ class GatewayEndpoint(instanceWithDelay: Seq[(DifftestBundle, Int)], config: Gat
     WireInit(bundle)
   }
 
-  val validated = Validate(preprocessed, config)
-  val instances = chiselTypeOf(validated).map(_.bits).toSeq
-  val toSink = if (config.isDelta) {
-    WireInit(Delta(validated, config))
+  val replayed = if (config.hasReplay) {
+    WireInit(Replay(preprocessed, config))
+  } else {
+    WireInit(preprocessed)
+  }
+
+  val validated = Validate(replayed, config)
+
+  val squashed = if (config.isSquash) {
+    WireInit(Squash(validated, config))
   } else {
     WireInit(validated)
   }
+  val instances = chiselTypeOf(squashed).map(_.bits).toSeq
+  val deltas = if (config.isDelta) {
+    WireInit(Delta(squashed, config))
+  } else {
+    WireInit(squashed)
+  }
+  val toSink = deltas
 
   val zoneControl = Option.when(config.hasDutZone)(Module(new ZoneControl(config)))
   val step = IO(Output(UInt(config.stepWidth.W)))
@@ -280,6 +344,17 @@ object GatewaySink {
     config.style match {
       case "dpic" => DPIC.batch(template, control, io, config)
       case _      => DPIC.batch(template, control, io, config) // Default: DPI-C
+    }
+    val out = Option.when(config.isFPGA) {
+      IO(new Bundle {
+        val data = Output(UInt(config.batchBitWidth.W))
+        val enable = Output(Bool())
+      })
+    }
+    if (config.isFPGA) {
+      out.get.data := Cat(io.data, io.info)
+      out.get.enable := control.enable
+      dontTouch(out.get)
     }
   }
 

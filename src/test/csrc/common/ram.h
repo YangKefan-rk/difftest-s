@@ -22,6 +22,7 @@
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <set>
 #include <unordered_map>
 #include <vector>
 
@@ -94,7 +95,15 @@ private:
 
 protected:
   uint64_t memory_size; // in bytes
+#ifdef FUZZING
+  std::set<uint64_t> accessed_indices;
+#endif
   InputReader *createInputReader(const char *image);
+  void inline on_access(uint64_t index) {
+#ifdef FUZZING
+    accessed_indices.insert(index);
+#endif
+  }
 
 public:
   SimMemory(uint64_t n_bytes) : memory_size(n_bytes) {}
@@ -118,6 +127,7 @@ public:
     return nullptr;
   }
   virtual uint64_t &at(uint64_t index) = 0;
+  void display_stats();
 };
 
 class MmapMemory : public SimMemory {
@@ -133,6 +143,7 @@ public:
     func(ram, n_bytes);
   }
   uint64_t &at(uint64_t index) {
+    on_access(index);
     return ram[index];
   }
 
@@ -158,8 +169,10 @@ public:
 class FootprintsMemory : public SimMemory {
 private:
   std::unordered_map<uint64_t, uint64_t> ram;
+  std::ifstream footprints_file;
   std::vector<std::function<void(uint64_t, uint64_t)>> callbacks;
   InputReader *reader;
+  uint64_t n_accessed;
 
 protected:
   void add_callback(std::function<void(uint64_t, uint64_t)> func) {

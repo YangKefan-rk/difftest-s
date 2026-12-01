@@ -32,6 +32,14 @@ struct OperationId {
 struct ObservationTime {
   uint64_t rank = 0;
   bool valid = false;
+  // Internal certificate for loads sampling one source-closed read-only prefix.
+  // It does not assert an order between equal-rank group members.
+  bool unordered_read_group = false;
+  // Independent effects commute on their enabled bytes; this certificate
+  // preserves a partial order without inventing order inside the group.
+  bool unordered_effect_group = false;
+  // A physical coalesced store was the only memory effect in its closed cycle.
+  bool isolated_store_group = false;
 };
 
 enum class CheckStatus {

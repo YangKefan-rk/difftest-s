@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <limits>
 #include <sstream>
+#include <type_traits>
 #include <unistd.h>
 #include <utility>
 
@@ -285,11 +286,13 @@ Runtime::Runtime(unsigned harts, UcRamProfile uc_profile)
 
 CheckResult Runtime::initialize_uc_profile() {
   if (uc_profile_.kind == UcRamProfileKind::Disabled)
-    return uc_profile_.zero_pages.empty() && !uc_profile_.native_bridge
+    return uc_profile_.zero_pages.empty() && uc_profile_.sources.empty() && !uc_profile_.native_bridge
         ? CheckResult{} : invalid("disabled UC profile carries configuration");
 #if NUM_CORES > 1 && defined(CONFIG_DIFFTEST_SOURCEPREFIXEVENT)
-  if (uc_profile_.kind != UcRamProfileKind::LinkNanExtraMemNative || harts_.size() != 4 ||
-      !uc_profile_.native_bridge ||
+  const bool native = uc_profile_.kind == UcRamProfileKind::LinkNanExtraMemNative;
+  if ((!native && uc_profile_.kind != UcRamProfileKind::LinkNanExtraMemScalar) ||
+      (!native && (uc_profile_.sources.size() != harts_.size() || uc_profile_.native_bridge)) ||
+      (native && (harts_.size() != 4 || !uc_profile_.sources.empty() || !uc_profile_.native_bridge)) ||
       uc_profile_.zero_pages.empty() ||
       uc_profile_.zero_pages.size() > 64)
     return invalid("UC profile requires a fixed hart roster and at most 64 explicit zero pages");
@@ -299,20 +302,34 @@ CheckResult Runtime::initialize_uc_profile() {
         !pages.insert(page).second)
       return invalid("UC zero page is duplicated, unaligned or outside independent extraMem");
   }
+  for (const auto &sources : uc_profile_.sources) {
+    if (sources.request.empty())
+      return invalid("UC profile has no request producer");
+    for (const auto *role : {&sources.request, &sources.read_sample, &sources.write_effect})
+      if (!role->empty() && *role->rbegin() >= UcRamSources::absent)
+        return invalid("UC profile has an invalid producer ID");
+  }
+  // The typed prototype has no independent external-source proof. Native v2
+  // records retain the actual Bridge proof and pass its full export checks.
+  if (semantic_export_enabled_ && !native)
+    semantic_export_overflow_ = true;
+  if (native) {
 #ifdef DIFFTEST_S_UC_NATIVE_V1
-  const auto state = uc_profile_.native_bridge->snapshot();
-  if (!state.status)
-    return state.status;
-  if (state.expected_producers != 17)
-    return invalid("native RAM profile requires the pinned passive-raw-v2 producer contract");
-  if (!sfuzz_uc_raw_set_consumer_v1([](const SfuzzUcRawRecord *record, void *context) -> int {
-        return record && bool(static_cast<UcBridge *>(context)->ingest(*record));
-      }, uc_profile_.native_bridge.get()))
-    return invalid("native UC consumer registration requires an unused bootstrap-only transport");
-  return {}; // GlobalMem is initialized after difftest_init in the simulator.
+    const auto state = uc_profile_.native_bridge->snapshot();
+    if (!state.status)
+      return state.status;
+    if (state.expected_producers != 17)
+      return invalid("native RAM profile requires the pinned passive-raw-v2 producer contract");
+    if (!sfuzz_uc_raw_set_consumer_v1([](const SfuzzUcRawRecord *record, void *context) -> int {
+          return record && bool(static_cast<UcBridge *>(context)->ingest(*record));
+        }, uc_profile_.native_bridge.get()))
+      return invalid("native UC consumer registration requires an unused bootstrap-only transport");
+    return {}; // GlobalMem is initialized after difftest_init in the simulator.
 #else
-  return {CheckStatus::Unsupported, 0, "native UC profile requires the native build macro"};
+    return {CheckStatus::Unsupported, 0, "native UC profile requires the native build macro"};
 #endif
+  }
+  return seed_uc_zero_pages();
 #else
   return {CheckStatus::Unsupported, 0, "UC profile requires source-prefix transport"};
 #endif
@@ -336,6 +353,68 @@ CheckResult Runtime::seed_uc_zero_pages() {
 bool Runtime::uc_word_is_declared(uint64_t address) const {
   return address % 8 == 0 && std::find(uc_profile_.zero_pages.begin(), uc_profile_.zero_pages.end(),
       address & ~UINT64_C(4095)) != uc_profile_.zero_pages.end();
+}
+
+CheckResult Runtime::submit_uc_request(const UcRequest &request) {
+  if (!coverage_)
+    return coverage_;
+  if (uc_profile_.kind != UcRamProfileKind::LinkNanExtraMemScalar)
+    return unsupported("typed UC request requires the legacy qualified profile, not native input");
+  if (uc_inputs_.size() == max_semantic_events)
+    return failure_ = invalid("UC input queue capacity exhausted");
+  finalized_ = false;
+  uc_inputs_.emplace_back(request);
+  return {};
+}
+
+CheckResult Runtime::submit_uc_completion(const UcCompletion &completion) {
+  if (!coverage_)
+    return coverage_;
+  if (uc_profile_.kind != UcRamProfileKind::LinkNanExtraMemScalar)
+    return unsupported("typed UC completion requires the legacy qualified profile, not native input");
+  if (uc_inputs_.size() == max_semantic_events)
+    return failure_ = invalid("UC input queue capacity exhausted");
+  finalized_ = false;
+  uc_inputs_.emplace_back(completion);
+  return {};
+}
+
+CheckResult Runtime::validate_uc_source(unsigned hart, const UcSourcePosition &position,
+                                       const std::set<unsigned> &allowed) {
+#ifdef CONFIG_DIFFTEST_SOURCEPREFIXEVENT
+  if (!allowed.count(position.source_id))
+    return {CheckStatus::Unsupported, 0, "UC observation has no qualified profile producer"};
+  if (!position.sequence || !position.cycle || position.cycle == UINT64_MAX || position.cycle > latest_cycle_)
+    return invalid("UC source position is missing");
+  const auto boundary = source_boundary().snapshot();
+  if (!boundary.status)
+    return boundary.status;
+  if (!boundary.catalog_complete || !boundary.reset_epoch_verified)
+    return {CheckStatus::Incomplete, 0, "UC source catalog or reset epoch is not verified"};
+  const auto producers = source_boundary().producer_watermarks();
+  const auto producer = std::find_if(producers.begin(), producers.end(), [&](const auto &source) {
+    return source.hart == hart && source.source_id == position.source_id;
+  });
+  if (producer == producers.end() || producer->kind != 7 || producer->event_sequence < position.sequence)
+    return {CheckStatus::Incomplete, 0, "UC source event is not delivered by a registered memory producer"};
+  auto &last = uc_source_sequences_[{hart, position.source_id}];
+  if (position.sequence <= last || (transport_watermark_ && position.cycle <= *transport_watermark_))
+    return invalid("UC source sequence is reused or arrived behind the completed watermark");
+  last = position.sequence; // Raw diagnostic phases can leave valid sequence gaps.
+  return {};
+#else
+  (void)hart;
+  (void)position;
+  (void)allowed;
+  return {CheckStatus::Unsupported, 0, "typed UC source requires source-prefix transport"};
+#endif
+}
+
+CheckResult Runtime::bind_uc_request(const UcRequest &request) {
+  if (request.hart >= uc_profile_.sources.size())
+    return invalid("UC request names an unregistered legacy hart");
+  auto result = validate_uc_source(request.hart, request.source, uc_profile_.sources[request.hart].request);
+  return result ? record_uc_request(request) : result;
 }
 
 CheckResult Runtime::record_uc_request(const UcRequest &request,
@@ -426,7 +505,7 @@ CheckResult Runtime::publish_uc_store(const UcTransaction &transaction, const Uc
       semantic_export_overflow_ = true;
     } else {
       SemanticGroup record{completion.hart, completion.transaction_uid, completion.source.cycle,
-          UcSourcePosition::absent, 0, completion.address, completion.mask, {store.id},
+          UcRamSources::absent, 0, completion.address, completion.mask, {store.id},
           {{store.id, enabled_byte_mask(store.memory.mask)}}, std::move(external_effect)};
       semantic_groups_.push_back(std::move(record));
     }
@@ -450,6 +529,15 @@ CheckResult Runtime::validate_native_uc_store(const Active &active) const {
   (void)active;
 #endif
   return {};
+}
+
+CheckResult Runtime::capture_uc_completion(const UcCompletion &completion) {
+  if (completion.hart >= uc_profile_.sources.size())
+    return invalid("UC completion names an unregistered legacy hart");
+  const auto &sources = uc_profile_.sources[completion.hart];
+  auto result = validate_uc_source(completion.hart, completion.source,
+      completion.observation == UcObservationKind::WriteEffect ? sources.write_effect : sources.read_sample);
+  return result ? enqueue_uc_completion(completion) : result;
 }
 
 CheckResult Runtime::enqueue_uc_completion(const UcCompletion &completion,
@@ -665,6 +753,21 @@ void Runtime::print_native_uc_diagnostics(const char *phase) const {
 #else
   (void)phase;
 #endif
+}
+
+CheckResult Runtime::capture_uc_inputs() {
+  while (!uc_inputs_.empty()) {
+    const auto result = std::visit([this](const auto &event) -> CheckResult {
+      if constexpr (std::is_same_v<std::decay_t<decltype(event)>, UcRequest>)
+        return bind_uc_request(event);
+      else
+        return capture_uc_completion(event);
+    }, uc_inputs_.front());
+    if (!result)
+      return failure_ = result;
+    uc_inputs_.pop_front();
+  }
+  return {};
 }
 
 bool Runtime::independently_execute_skipped_uc(unsigned hart) const {
@@ -1425,6 +1528,9 @@ CheckResult Runtime::capture(const std::vector<DiffTestState *> &states) {
   auto uc_result = capture_native_uc(states);
   if (!uc_result)
     return failure_ = uc_result;
+  uc_result = capture_uc_inputs();
+  if (!uc_result)
+    return uc_result;
   // Audit after collecting every hart: the result must not depend on which
   // hart's packet happened to be visited first in this capture.
   for (uint64_t cycle : touched_cycles_) {
@@ -2046,7 +2152,7 @@ CheckResult Runtime::finish() {
     return pending("INCOMPLETE_RUN: not every participating hart has terminated");
   if (!covered())
     return coverage_;
-  if (!uc_transactions_.empty())
+  if (!uc_inputs_.empty() || !uc_transactions_.empty())
     return pending("INCOMPLETE_RUN: UC requests await qualified completions");
 #ifdef DIFFTEST_S_UC_NATIVE_V1
   if (uc_profile_.kind == UcRamProfileKind::LinkNanExtraMemNative) {

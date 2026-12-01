@@ -89,7 +89,7 @@ struct EmuArgs {
   bool overwrite_nbytes_autoset = false;
 };
 
-class Emulator {
+class Emulator final : public DUT {
 private:
   DUT_TOP *dut_ptr;
 #if VM_TRACE == 1
@@ -149,6 +149,8 @@ public:
 #if NUM_CORES > 1 && !defined(CONFIG_NO_DIFFTEST)
     // Only all-hart finalization can certify a multicore RVWMO run.
     return trapCode == STATE_GOODTRAP;
+#elif defined(FUZZING)
+    return !(trapCode == STATE_ABORT);
 #else
     return trapCode == STATE_GOODTRAP || trapCode == STATE_LIMIT_EXCEEDED || trapCode == STATE_SIM_EXIT;
 #endif

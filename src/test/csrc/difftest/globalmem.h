@@ -58,4 +58,9 @@ void update_globalmem(uint64_t address, const void *source, uint64_t mask, int s
 void read_globalmem(uint64_t address, void *destination, uint64_t size);
 bool in_pmem(uint64_t address);
 
+#ifdef ENABLE_STORE_LOG
+void globalmem_set_store_log(bool enabled);
+void globalmem_store_log_reset();
+void globalmem_store_log_restore();
+#endif
 #endif

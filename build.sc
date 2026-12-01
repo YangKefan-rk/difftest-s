@@ -14,6 +14,7 @@
 ***************************************************************************************/
 
 import mill._
+import mill.api.PathRef
 import scalalib._
 import publish._
 
@@ -45,5 +46,19 @@ trait DiffTestModule extends CommonDiffTest {
 
   override def scalacOptions = super.scalacOptions() ++
     Seq("-Xfatal-warnings", "-deprecation:false", "-unchecked", "-Xlint")
+
+}
+
+object difftest extends Cross[Difftest](ivys.chiselCrossVersions.keys.toSeq)
+trait Difftest extends CommonDiffTest { outer =>
+
+  override def millSourcePath = os.Path(sys.env("MILL_WORKSPACE_ROOT"))
+
+  object test extends SbtTests with TestModule.ScalaTest {
+    override def millSourcePath = outer.millSourcePath
+    override def sources = T.sources {
+      super.sources() ++ Seq(PathRef(millSourcePath / "src" / "generator" / s"$crossValue"))
+    }
+  }
 
 }

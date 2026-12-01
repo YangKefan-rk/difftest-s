@@ -25,6 +25,9 @@
 #include "external_af.h"
 #include <queue>
 #include <vector>
+#ifdef FUZZING
+#include "emu.h"
+#endif // FUZZING
 
 enum {
   EX_IAM,       // instruction address misaligned
@@ -87,6 +90,13 @@ enum retire_mem_type {
   RET_OTHER = 0,
   RET_LOAD,
   RET_STORE
+};
+
+class store_event_t {
+public:
+  uint64_t addr;
+  uint64_t data;
+  uint8_t mask;
 };
 
 class CommitTrace {
@@ -249,7 +259,7 @@ public:
     return dut->trap.hasTrap;
   }
   inline int get_trap_code() {
-    if (dut->trap.code > STATE_SIM_EXIT && dut->trap.code < STATE_RUNNING) {
+    if (dut->trap.code > STATE_FUZZ_COND && dut->trap.code < STATE_RUNNING) {
       return STATE_BADTRAP;
     } else {
       return dut->trap.code;
@@ -324,12 +334,17 @@ protected:
 #else
   static const uint64_t commit_storage = 1;
 #endif // CONFIG_DIFFTEST_BATCH
+#ifdef CONFIG_DIFFTEST_SQUASH
+  static const uint64_t timeout_scale = 256;
+#else
+  static const uint64_t timeout_scale = 1;
+#endif // CONFIG_DIFFTEST_SQUASH
 #if defined(CPU_NUTSHELL) || defined(CPU_ROCKET_CHIP)
   static const uint64_t first_commit_limit = 1000;
 #elif defined(CPU_XIANGSHAN)
   static const uint64_t first_commit_limit = 50000;
 #endif
-  static const uint64_t stuck_commit_limit = first_commit_limit;
+  static const uint64_t stuck_commit_limit = first_commit_limit * timeout_scale;
 
 public:
   static const uint64_t stuck_limit = stuck_commit_limit * commit_storage;
@@ -379,6 +394,14 @@ protected:
   uint64_t track_instr = 0;
 #endif
 
+#ifdef CONFIG_DIFFTEST_SQUASH
+  int commit_stamp = 0;
+#ifdef CONFIG_DIFFTEST_LOADEVENT
+  std::queue<DifftestLoadEvent> load_event_queue;
+  void load_event_record();
+#endif // CONFIG_DIFFTEST_LOADEVENT
+#endif // CONFIG_DIFFTEST_SQUASH
+
 #ifdef CONFIG_DIFFTEST_STOREEVENT
   std::queue<DifftestStoreEvent> store_event_queue;
   void store_event_record();
@@ -389,7 +412,7 @@ protected:
 #endif
 
 
-#if NUM_CORES > 1 && defined(CONFIG_DIFFTEST_TLBEVENT)
+#if NUM_CORES > 1 && defined(CONFIG_DIFFTEST_TLBEVENT) && !defined(CONFIG_DIFFTEST_SQUASH)
   // Cleared on allocation, including ROB/FTQ reuse after a redirect.
   std::vector<DifftestTlbEvent> fetch_translations[1 << 10];
   std::vector<DifftestTlbEvent> pending_translations[1 << 10];
@@ -404,6 +427,7 @@ protected:
     last_commit = get_trap_event()->cycleCnt;
   }
   int check_timeout();
+  int check_all();
   void regcpy_dut_to_ref();
   void do_first_instr_commit();
   void do_interrupt();
@@ -464,6 +488,22 @@ protected:
   inline bool has_wfi() {
     return dut->trap.hasWFI;
   }
+  inline bool in_disambiguation_state() {
+    static bool was_found = false;
+#ifdef FUZZING
+    // Only in fuzzing mode
+    if (proxy->in_disambiguation_state()) {
+      was_found = true;
+      dut->trap.hasTrap = 1;
+      dut->trap.code = STATE_AMBIGUOUS;
+#ifdef FUZZER_LIB
+      stats.exit_code = SimExitCode::ambiguous;
+#endif // FUZZER_LIB
+    }
+#endif // FUZZING
+    return was_found;
+  }
+
 #ifdef CONFIG_DIFFTEST_ARCHINTDELAYEDUPDATE
   int delayed_int[32] = {0};
 #endif // CONFIG_DIFFTEST_ARCHINTDELAYEDUPDATE
@@ -494,6 +534,22 @@ protected:
 #ifdef CONFIG_DIFFTEST_VECFOFSYNCEVENT
   void do_vec_fof_sync();
 #endif
+#ifdef CONFIG_DIFFTEST_REPLAY
+  struct {
+    bool in_replay = false;
+    int trace_head;
+    int trace_size;
+  } replay_status;
+
+  DiffState *state_ss = NULL;
+  int proxy_reg_size = 0;
+  uint8_t *proxy_reg_ss = NULL;
+  uint64_t squash_csr_buf[4096];
+  bool can_replay();
+  bool in_replay_range();
+  void replay_snapshot();
+  void do_replay();
+#endif // CONFIG_DIFFTEST_REPLAY
 };
 
 extern Difftest **difftest;
@@ -513,5 +569,14 @@ void difftest_trace_read();
 void difftest_trace_write(int step);
 
 int init_nemuproxy(size_t);
+
+#ifdef CONFIG_DIFFTEST_SQUASH
+extern "C" void set_squash_scope();
+extern "C" void difftest_squash_enable(int enable);
+#endif // CONFIG_DIFFTEST_SQUASH
+#ifdef CONFIG_DIFFTEST_REPLAY
+extern "C" void set_replay_scope();
+extern "C" void difftest_replay_head(int idx);
+#endif // CONFIG_DIFFTEST_REPLAY
 
 #endif

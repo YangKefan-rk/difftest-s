@@ -45,6 +45,8 @@ private:
   struct OrderPoint {
     OperationId id;
     ObservationTime time;
+    bool ordinary_load = false;
+    bool ordinary_store = false;
   };
   struct UpperBound {
     OrderPoint after;
@@ -92,6 +94,7 @@ private:
   std::map<uint32_t, HartState> harts_;
   static OrderPoint point(const MemoryOperation &operation);
   static CheckResult compare(const DependencySummary &before, const OrderPoint &after, unsigned rule);
+  static bool unordered(const OrderPoint &point);
   static CheckResult check_certified_after(const StoreTime &store, const OrderPoint &after, unsigned rule);
   static void tighten_upper(PendingStore &store, const OrderPoint &after, unsigned rule);
   static CheckResult require_before(OrderSummary before, const OrderPoint &after, unsigned rule,

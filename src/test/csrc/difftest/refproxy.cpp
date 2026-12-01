@@ -98,6 +98,11 @@ AbstractRefProxy::AbstractRefProxy(int coreid, size_t ram_size, const char *env,
     ref_set_ramsize(ram_size);
   }
 
+#ifdef ENABLE_STORE_LOG
+  check_and_assert(ref_store_log_reset);
+  check_and_assert(ref_store_log_restore);
+#endif // ENABLE_STORE_LOG
+
   ref_init();
   if (NUM_CORES > 1) {
     check_and_assert(ref_private_memory_bytes);
@@ -281,8 +286,56 @@ void RefProxy::flash_init(const uint8_t *flash_base, size_t size, const char *fl
   }
 }
 
-bool RefProxy::do_csr_waive(DiffTestState *) {
-  return false;
+#ifdef CPU_ROCKET_CHIP
+// similar function as encodeVirtualAddress@RocketCore.scala: 1151
+static uint64_t encode_vaddr(uint64_t vaddr) {
+  int64_t hi = (int64_t)vaddr >> 39;
+  if (hi == 0 || hi == -1) {
+    return vaddr;
+  }
+  hi = ((vaddr >> 38) & 0x1) ? 0 : -1;
+  uint64_t mask = (1UL << 39) - 1;
+  return (vaddr & mask) | (hi & (~mask));
+}
+
+static uint64_t sext_vaddr_40bit(uint64_t vaddr) {
+  uint64_t hi = ((vaddr >> 39) & 0x1) ? -1UL : 0;
+  uint64_t mask = (1UL << 40) - 1;
+  return (vaddr & mask) | (hi & (~mask));
+}
+
+static uint64_t read_stvec(uint64_t vaddr) {
+  vaddr = vaddr & ((1UL << 39) - 1);
+  vaddr = vaddr & (~((vaddr & 0x1) ? 0xfeUL : 0x2UL));
+  return ((int64_t)vaddr << 25) >> 25;
+}
+
+static uint64_t read_mtvec(uint64_t paddr) {
+  paddr = paddr & ((1UL << 32) - 1);
+  return paddr & (~((paddr & 0x1) ? 0xfeUL : 0x2UL));
+}
+#endif // CPU_ROCKET_CHIP
+
+bool RefProxy::do_csr_waive(DiffTestState *dut) {
+#define CSR_WAIVE(field, mapping)                             \
+  do {                                                        \
+    uint64_t v = mapping(csr.field);                          \
+    if (csr.field != dut->csr.field && dut->csr.field == v) { \
+      csr.field = v;                                          \
+      has_waive = true;                                       \
+    }                                                         \
+  } while (0);
+
+  bool has_waive = false;
+#ifdef CPU_ROCKET_CHIP
+  CSR_WAIVE(mtval, encode_vaddr);
+  CSR_WAIVE(mtval, sext_vaddr_40bit);
+  CSR_WAIVE(stval, encode_vaddr);
+  CSR_WAIVE(stval, sext_vaddr_40bit);
+  CSR_WAIVE(mtvec, read_mtvec);
+  CSR_WAIVE(stvec, read_stvec);
+#endif // CPU_ROCKET_CHIP
+  return has_waive;
 }
 
 #define NEMU_ENV_VARIABLE "NEMU_HOME"
